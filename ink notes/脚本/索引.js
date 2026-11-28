@@ -4,7 +4,7 @@
  * 顶部提供分类查看：点分类筛掉其它分类，再点一次回到全部。
  */
 (async () => {
-  if (!window.__MOJI_CORE__) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 5) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -58,6 +58,20 @@
 
     const row = make("div", "mj-index-entry");
     row.dataset.category = category;
+    const selectionLabel = make("label", "mj-entry-select");
+    selectionLabel.hidden = true;
+    const checkbox = make("input", "mj-entry-checkbox");
+    checkbox.type = "checkbox";
+    checkbox.setAttribute("aria-label", "选择日记：" + (page.file.name || page.file.path));
+    checkbox.addEventListener("change", () => {
+      if (bulkBusy) return;
+      if (checkbox.checked) selected.add(page.file.path);
+      else selected.delete(page.file.path);
+      clearPreview();
+      updateBulk();
+    });
+    selectionLabel.appendChild(checkbox);
+    row.appendChild(selectionLabel);
 
     const dateBlock = make("div", "mj-index-date");
     dateBlock.appendChild(make("strong", "", day.toFormat("dd")));
@@ -87,9 +101,12 @@
     }
 
     row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
-    row.addEventListener("contextmenu", event => M.showPageMenu(event, page, categoryList));
+    row.addEventListener("contextmenu", event => {
+      if (bulkMode) { event.preventDefault(); return; }
+      M.showPageMenu(event, page, categoryList);
+    });
 
-    entries.push({ row, month: M.chineseMonth(day), category });
+    entries.push({ row, month: M.chineseMonth(day), category, page, checkbox, selectionLabel });
   }
 
   /* ---------- 分类查看条 ---------- */
@@ -104,7 +121,37 @@
   filterBar.appendChild(chipRow);
 
   const listRegion = make("div", "mj-index-list");
+  const bulkTools = make("section", "mj-bulk-tools");
+  bulkTools.setAttribute("aria-label", "日记批量归类");
+  const bulkHead = make("div", "mj-bulk-controls");
+  const toggleBulk = make("button", "mj-action mj-bulk-toggle", "批量归类");
+  toggleBulk.type = "button";
+  const undoButton = make("button", "mj-small-action mj-category-undo", "撤销上次归类");
+  undoButton.type = "button";
+  bulkHead.append(toggleBulk, undoButton);
+  const bulkPanel = make("div", "mj-bulk-panel");
+  bulkPanel.hidden = true;
+  const selectionStatus = make("div", "mj-bulk-selection-status");
+  selectionStatus.setAttribute("role", "status");
+  const controls = make("div", "mj-bulk-controls");
+  const selectVisible = make("button", "mj-small-action mj-bulk-select-visible", "选择当前筛选的全部");
+  const clearSelection = make("button", "mj-small-action mj-bulk-clear", "清空选择");
+  const target = make("div", "mj-bulk-target");
+  target.setAttribute("role", "group");
+  target.setAttribute("aria-label", "批量归类目标");
+  const targetSummary = make("div", "mj-bulk-target-summary");
+  targetSummary.setAttribute("role", "status");
+  const previewButton = make("button", "mj-action mj-bulk-preview-button", "预览移动");
+  [selectVisible, clearSelection, previewButton].forEach(button => { button.type = "button"; });
+  controls.append(selectVisible, clearSelection, target, targetSummary, previewButton);
+  bulkPanel.append(selectionStatus, controls);
+  const previewRegion = make("div", "mj-bulk-preview");
+  previewRegion.hidden = true;
+  const bulkStatus = make("div", "mj-bulk-status");
+  bulkStatus.setAttribute("role", "status");
+  bulkTools.append(bulkHead, bulkPanel, previewRegion, bulkStatus);
   container.appendChild(filterBar);
+  container.appendChild(bulkTools);
   container.appendChild(listRegion);
 
   const known = new Set(categoryNodes.map(node => node.name));
@@ -118,6 +165,150 @@
   let moreButton = null;
   let lastMonth = "";
   let chips = [];
+  let bulkMode = false;
+  let bulkBusy = false;
+  let targetCategory = "";
+  let preview = null;
+  const selected = new Set();
+
+  /* 每个下拉框只列当前父级的直属子类；选中父级本身即为有效目标。 */
+  function renderTargetPicker(path, focusDepth) {
+    const parts = M.splitPath(path);
+    target.replaceChildren();
+    targetCategory = "";
+    let parent = "";
+    for (let depth = 0; depth < M.LEVEL_MAX; depth += 1) {
+      const siblings = categoryNodes.filter(node => (node.parent || "") === parent);
+      if (!siblings.length) break;
+      const select = make("select", "mj-category-input mj-bulk-target-level");
+      select.dataset.depth = String(depth);
+      select.setAttribute("aria-label", "第 " + (depth + 1) + " 级目标分类");
+      const placeholder = make("option", "", parent ? "不选子分类，归入「" + M.leafOf(parent) + "」" : "选择一级分类");
+      placeholder.value = "";
+      select.appendChild(placeholder);
+      siblings.forEach(node => {
+        const option = make("option", "", node.leaf + (node.children.length ? "（含子分类）" : ""));
+        option.value = node.name;
+        select.appendChild(option);
+      });
+      const ancestor = parent;
+      select.addEventListener("change", () => {
+        if (bulkBusy) return;
+        renderTargetPicker(select.value || ancestor, depth);
+        clearPreview();
+        updateBulk();
+      });
+      target.appendChild(select);
+      const candidate = parts[depth] ? M.joinPath([parent, parts[depth]]) : "";
+      if (!siblings.some(node => node.name === candidate)) break;
+      select.value = candidate;
+      targetCategory = candidate;
+      parent = candidate;
+    }
+    target.dataset.category = targetCategory;
+    targetSummary.textContent = targetCategory
+      ? "目标：" + M.categoryLabel(targetCategory) + "（不选下级即可归入当前分类）"
+      : "逐级选择目标分类，可停在任意一级。";
+    if (focusDepth !== undefined) target.querySelectorAll("select")[focusDepth]?.focus();
+  }
+
+  function clearPreview() {
+    preview = null;
+    previewRegion.replaceChildren();
+    previewRegion.hidden = true;
+  }
+
+  function updateBulk() {
+    bulkPanel.hidden = !bulkMode;
+    toggleBulk.textContent = bulkMode ? "完成整理" : "批量归类";
+    toggleBulk.setAttribute("aria-expanded", String(bulkMode));
+    const pool = visibleEntries();
+    selectionStatus.textContent = "已选 " + selected.size + " 篇（当前筛选下 "
+      + pool.filter(entry => selected.has(entry.page.file.path)).length + " 篇）";
+    entries.forEach(entry => {
+      entry.selectionLabel.hidden = !bulkMode;
+      entry.checkbox.checked = selected.has(entry.page.file.path);
+      entry.checkbox.disabled = bulkBusy;
+      entry.row.classList.toggle("is-batch", bulkMode);
+      entry.row.classList.toggle("is-selected", selected.has(entry.page.file.path));
+    });
+    bulkTools.querySelectorAll("button, select").forEach(control => { control.disabled = bulkBusy; });
+    chips.forEach(chip => { chip.disabled = bulkBusy; });
+    if (moreButton) moreButton.disabled = bulkBusy;
+    selectVisible.disabled = bulkBusy || !pool.length;
+    clearSelection.disabled = bulkBusy || !selected.size;
+    previewButton.disabled = bulkBusy || !selected.size || !targetCategory;
+    const undo = M.categoryUndoInfo();
+    undoButton.disabled = bulkBusy || !undo.available;
+    undoButton.textContent = undo.available ? "撤销上次归类（" + undo.count + " 篇）" : "撤销上次归类";
+    undoButton.title = undo.available ? "撤销归入「" + M.categoryLabel(undo.target) + "」的操作，仅恢复分类字段" : "暂无可撤销的归类操作";
+  }
+
+  async function runBulk(task) {
+    if (bulkBusy) return;
+    bulkBusy = true;
+    bulkStatus.textContent = "保存中…";
+    bulkStatus.classList.remove("is-error");
+    bulkTools.setAttribute("aria-busy", "true");
+    updateBulk();
+    try { await task(); }
+    catch (error) {
+      bulkStatus.textContent = error.message || "分类保存失败，请重试";
+      bulkStatus.classList.add("is-error");
+    } finally {
+      bulkBusy = false;
+      bulkTools.removeAttribute("aria-busy");
+      updateBulk();
+    }
+  }
+
+  toggleBulk.addEventListener("click", () => {
+    if (bulkBusy) return;
+    bulkMode = !bulkMode;
+    if (!bulkMode) selected.clear();
+    clearPreview();
+    updateBulk();
+  });
+  selectVisible.addEventListener("click", () => {
+    visibleEntries().forEach(entry => selected.add(entry.page.file.path));
+    clearPreview(); updateBulk();
+  });
+  clearSelection.addEventListener("click", () => { selected.clear(); clearPreview(); updateBulk(); });
+  previewButton.addEventListener("click", () => {
+    if (bulkBusy || !targetCategory || !selected.size) return;
+    clearPreview();
+    const snapshot = { pages: entries.filter(entry => selected.has(entry.page.file.path)).map(entry => entry.page), target: targetCategory };
+    preview = snapshot;
+    previewRegion.hidden = false;
+    previewRegion.appendChild(make("strong", "", "将 " + snapshot.pages.length + " 篇日记归入「" + M.categoryLabel(snapshot.target) + "」"));
+    const list = make("ul", "mj-bulk-preview-list");
+    snapshot.pages.slice(0, 6).forEach(page => list.appendChild(make("li", "", (page.file.name || page.file.path) + " · " + M.categoryLabel(page.category || M.HOLE))));
+    previewRegion.appendChild(list);
+    if (snapshot.pages.length > 6) previewRegion.appendChild(make("p", "", "另有 " + (snapshot.pages.length - 6) + " 篇。只修改分类字段，不移动或删除日记文件。"));
+    const confirm = make("button", "mj-action mj-action-primary mj-bulk-confirm", "确认移动");
+    const cancel = make("button", "mj-small-action", "取消");
+    confirm.type = cancel.type = "button";
+    confirm.addEventListener("click", () => {
+      if (preview !== snapshot || bulkBusy) return;
+      runBulk(async () => {
+        const result = await M.batchSetCategory(snapshot.pages, snapshot.target);
+        selected.clear(); clearPreview();
+        bulkStatus.textContent = result.changed ? "已更新 " + result.changed + " 篇，可撤销上次归类。" : "所选日记已在目标分类，无需更改。";
+      });
+    });
+    cancel.addEventListener("click", clearPreview);
+    previewRegion.append(confirm, cancel);
+    confirm.focus();
+  });
+  undoButton.addEventListener("click", () => {
+    const undo = M.categoryUndoInfo();
+    if (bulkBusy || !undo.available || !window.confirm("撤销上次归入「" + M.categoryLabel(undo.target) + "」的 " + undo.count + " 篇日记？只恢复分类，不覆盖正文。")) return;
+    runBulk(async () => {
+      const result = await M.undoLastCategoryChange();
+      selected.clear(); clearPreview();
+      bulkStatus.textContent = "已撤销 " + result.changed + " 篇日记的归类。";
+    });
+  });
 
   function matches(entry) {
     return !activeCategory || M.isUnder(entry.category, activeCategory);
@@ -237,10 +428,14 @@
     activeCategory = name;
     paintActive();
     renderList();
+    clearPreview();
+    updateBulk();
   }
 
+  renderTargetPicker("");
   paintChips();
   renderList();
+  updateBulk();
 
   container.appendChild(make("div", "mj-index-foot", "\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0"));
 })();

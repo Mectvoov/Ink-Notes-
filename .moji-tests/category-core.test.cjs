@@ -1,0 +1,331 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname, '../ink notes/脚本/moji-core.js'), 'utf8');
+const ROOT = 'ink notes/分类/';
+const CONFIG = 'ink notes/分类配置.md';
+
+function frontmatter(raw) {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const data = {};
+  if (!match) return data;
+  let key;
+  for (const line of match[1].split('\n')) {
+    if (/^\s+- /.test(line) && key) {
+      if (!Array.isArray(data[key])) data[key] = [];
+      data[key].push(line.trim().slice(2));
+      continue;
+    }
+    const item = line.match(/^([^:]+):\s*(.*)$/);
+    if (!item) continue;
+    key = item[1];
+    try { data[key] = JSON.parse(item[2]); } catch { data[key] = item[2]; }
+  }
+  return data;
+}
+
+async function fixture(names, flags = {}) {
+  const storage = flags.storage || new Map();
+  const files = new Map();
+  const commands = [];
+  const trashed = [];
+  const put = (filePath, content) => {
+    const f = { path: filePath, extension: 'md', content, fm: frontmatter(content) };
+    files.set(filePath, f);
+    return f;
+  };
+  const config = put(CONFIG, '---\ncategories: ' + JSON.stringify(names) + '\n---\n配置说明\n');
+  let renames = 0;
+  let modifyFailed = false;
+  let diaryFailed = false;
+  let trashFailed = false;
+  const maybeFailModify = f => {
+    if (f.path === flags.failModifyPath && !modifyFailed) {
+      modifyFailed = true;
+      throw Error('模拟分类页写入失败');
+    }
+  };
+  const mock = {
+    loadLocalStorage: key => storage.get(key),
+    saveLocalStorage: (key, value) => { storage.set(key, structuredClone(value)); },
+    vault: {
+      getAbstractFileByPath: p => files.get(p) || null,
+      read: async f => f.content,
+      cachedRead: async f => f.content,
+      create: async (p, content) => {
+        if (files.has(p)) throw Error('路径已占用');
+        return put(p, content);
+      },
+      modify: async (f, content) => {
+        maybeFailModify(f);
+        f.content = content;
+        f.fm = frontmatter(content);
+      },
+      process: async (f, fn) => {
+        maybeFailModify(f);
+        f.content = fn(f.content);
+        f.fm = frontmatter(f.content);
+      },
+      createFolder: async p => {
+        const folder = { path: p, children: [] };
+        files.set(p, folder);
+        return folder;
+      },
+      delete: async () => { throw Error('禁止永久删除'); }
+    },
+    fileManager: {
+      processFrontMatter: async (f, fn) => {
+        if (flags.failConfig && f === config) throw Error('模拟配置写入失败');
+        if (f.path === flags.failDiaryPath && !diaryFailed) {
+          diaryFailed = true;
+          throw Error('模拟日记写入失败');
+        }
+        const fm = structuredClone(f.fm);
+        fn(fm);
+        const body = f.content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+        f.content = '---\n' + Object.entries(fm).map(([k, v]) => k + ': ' + JSON.stringify(v)).join('\n') + '\n---\n' + body;
+        f.fm = fm;
+      },
+      renameFile: async (f, p) => {
+        if (flags.failSecondRename && ++renames === 2) throw Error('模拟改名失败');
+        if (files.has(p)) throw Error('目标已存在');
+        files.delete(f.path);
+        f.path = p;
+        files.set(p, f);
+      },
+      trashFile: async f => {
+        if (f.path === flags.failTrashPath && !trashFailed) {
+          trashFailed = true;
+          throw Error('模拟回收站失败');
+        }
+        trashed.push(f.path);
+        files.delete(f.path);
+      }
+    },
+    metadataCache: { getFileCache: f => ({ frontmatter: f.fm }) },
+    commands: { executeCommandById: id => { commands.push(id); return id === 'dataview:dataview-force-refresh-views'; } },
+    workspace: {}
+  };
+  const win = { confirm: () => true };
+  const dv = { pages: () => ({ where: () => ({ array: () => [] }) }) };
+  await new Function('app', 'dv', 'window', 'document', source.replace('(async () => {', 'return (async () => {'))(mock, dv, win, {});
+  const M = win.__MOJI_CORE__;
+  for (const name of names) put(ROOT + name + '.md', M.hubText(name));
+  return { M, files, put, config, commands, trashed, storage };
+}
+
+test('改名保留分类页的用户正文和额外属性', async () => {
+  const f = await fixture(['工作', '未分类']);
+  const hub = f.files.get(ROOT + '工作.md');
+  hub.content = hub.content.replace('type: category', 'type: category\n备注: "自定义属性"') + '\n## 我的补充\n需要保留的正文\n';
+  hub.fm = frontmatter(hub.content);
+  const result = await f.M.renameCategory('工作', '事务', []);
+  assert.equal(result.ok, true);
+  const moved = f.files.get(ROOT + '事务.md');
+  assert.match(moved.content, /需要保留的正文/);
+  assert.equal(moved.fm.备注, '自定义属性');
+  assert.equal(moved.fm.category, '事务');
+  assert.match(moved.content, /category = "事务"/);
+});
+
+test('旧版 v3 分类页安全升级并保留前后正文', async () => {
+  const f = await fixture(['工作', '未分类']);
+  const legacy = '---\ntype: category\ncategory: "工作"\ncustom: "保留"\n---\n前置文字\n<!-- moji-hub:v3 -->\n\n<div class="mj-index-heading">原来的路径</div>\n\n```dataview\nTABLE file.link\nFROM "ink notes/日记"\n```\n\n后置文字';
+  f.put(ROOT + '工作.md', legacy);
+  await f.M.ensureHub('工作');
+  const hub = f.files.get(ROOT + '工作.md');
+  assert.match(hub.content, /前置文字/);
+  assert.match(hub.content, /后置文字/);
+  assert.equal(hub.fm.custom, '保留');
+  assert.match(hub.content, /moji-generated:start/);
+  assert.equal((hub.content.match(/```dataview/g) || []).length, 1);
+});
+
+test('配置写入失败不能报成功，且回收新增分类页', async () => {
+  const f = await fixture(['生活', '未分类'], { failConfig: true });
+  const result = await f.M.addCategory('新类', []);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /失败/);
+  assert.equal(f.M.categories([]).includes('新类'), false);
+  assert.equal(f.files.has(ROOT + '新类.md'), false);
+});
+
+test('改名第二步失败时恢复已搬动的分类页和配置', async () => {
+  const f = await fixture(['工作', '工作/项目', '未分类'], { failSecondRename: true });
+  const before = f.files.get(ROOT + '工作.md').content;
+  const result = await f.M.renameCategory('工作', '事务', []);
+  assert.equal(result.ok, false);
+  assert.equal(f.files.get(ROOT + '工作.md')?.content, before);
+  assert.equal(f.files.has(ROOT + '工作/项目.md'), true);
+  assert.equal(f.files.has(ROOT + '事务.md'), false);
+  assert.equal(f.config.fm.categories.includes('工作'), true);
+});
+
+test('日记中途写入失败恢复先前日记的分类字段和分类页', async () => {
+  const f = await fixture(['工作', '未分类'], { failDiaryPath: 'b.md' });
+  const a = f.put('a.md', '---\ntype: diary\ncategory: "工作"\n---\n正文 A');
+  const b = f.put('b.md', '---\ntype: diary\ncategory: "工作"\n---\n正文 B');
+  const pages = [a, b].map(file => ({ file: { path: file.path }, category: '工作' }));
+  const result = await f.M.renameCategory('工作', '事务', pages);
+  assert.equal(result.ok, false);
+  assert.equal(a.fm.category, '工作');
+  assert.equal(Object.hasOwn(a.fm, 'category_ref'), false);
+  assert.match(a.content, /正文 A/);
+  assert.equal(b.fm.category, '工作');
+  assert.equal(f.files.has(ROOT + '工作.md'), true);
+  assert.equal(f.files.has(ROOT + '事务.md'), false);
+});
+
+test('分类页写入失败也恢复已修改的日记及配置', async () => {
+  const f = await fixture(['工作', '未分类'], { failModifyPath: ROOT + '事务.md' });
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "工作"\n---\n原文');
+  const result = await f.M.renameCategory('工作', '事务', [{ file: { path: 'a.md' }, category: '工作' }]);
+  assert.equal(result.ok, false);
+  assert.equal(diary.fm.category, '工作');
+  assert.equal(f.config.fm.categories.includes('工作'), true);
+  assert.equal(f.files.has(ROOT + '事务.md'), false);
+});
+
+test('移动父分类前检查全部后代的层级', async () => {
+  const f = await fixture(['甲', '甲/乙', '甲/乙/丙', '甲/乙/丙/丁', '未分类']);
+  const result = await f.M.renameCategory('甲', '新/甲', []);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /4|四|层级/);
+  assert.equal(f.files.has(ROOT + '甲.md'), true);
+  assert.equal(f.files.has(ROOT + '新/甲.md'), false);
+});
+
+test('刷新调用已注册的 Dataview 命令', async () => {
+  const f = await fixture(['未分类']);
+  f.M.refresh();
+  assert.equal(f.commands[0], 'dataview:dataview-force-refresh-views');
+});
+
+test('界面展示的路径和紧凑路径使用相同搜索规则', async () => {
+  const f = await fixture(['工作', '工作/AI', '未分类']);
+  assert.equal(f.M.categorySearchKey(' 工作 / AI '), f.M.categorySearchKey('工作/ai'));
+});
+
+test('目标路径有其他笔记时拒绝改名而不覆盖', async () => {
+  const f = await fixture(['工作', '未分类']);
+  f.put(ROOT + '事务.md', '# 私人笔记\n不可覆盖');
+  const result = await f.M.renameCategory('工作', '事务', []);
+  assert.equal(result.ok, false);
+  assert.match(f.files.get(ROOT + '事务.md').content, /不可覆盖/);
+  assert.equal(f.files.has(ROOT + '工作.md'), true);
+});
+
+test('删除中途失败时恢复被回收的分类页和日记分类', async () => {
+  const f = await fixture(['工作', '工作/项目', '未分类'], { failTrashPath: ROOT + '工作.md' });
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "工作/项目"\n---\n保留正文');
+  await assert.rejects(() => f.M.removeCategory('工作', [{ file: { path: 'a.md' }, category: '工作/项目' }]));
+  assert.equal(diary.fm.category, '工作/项目');
+  assert.equal(f.files.has(ROOT + '工作.md'), true);
+  assert.equal(f.files.has(ROOT + '工作/项目.md'), true);
+  assert.equal(f.config.fm.categories.includes('工作'), true);
+});
+
+test('正常改名连同后代一起更新，分类页仍仅有一段自动内容', async () => {
+  const f = await fixture(['工作', '工作/项目', '未分类']);
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "工作/项目"\n---\n正文');
+  const result = await f.M.renameCategory('工作', '事务', [{ file: { path: 'a.md' }, category: '工作/项目' }]);
+  assert.equal(result.ok, true);
+  assert.equal(diary.fm.category, '事务/项目');
+  assert.deepEqual(f.config.fm.categories, ['事务', '事务/项目', '未分类']);
+  const raw = f.files.get(ROOT + '事务/项目.md').content;
+  assert.equal((raw.match(/```dataview/g) || []).length, 1);
+});
+
+test('单篇归类可以撤销，并恢复原来缺失的字段而不覆盖正文', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const diary = f.put('a.md', '---\ntype: diary\n---\n原始正文');
+  await f.M.setCategory(diary, '工作');
+  assert.equal(f.M.categoryUndoInfo().count, 1);
+  diary.content += '\n归类后继续写的内容';
+  const result = await f.M.undoLastCategoryChange();
+  assert.equal(result.changed, 1);
+  assert.equal(Object.hasOwn(diary.fm, 'category'), false);
+  assert.equal(Object.hasOwn(diary.fm, 'category_ref'), false);
+  assert.match(diary.content, /归类后继续写的内容/);
+  assert.equal(f.M.categoryUndoInfo().available, false);
+});
+
+test('批量归类去重，作为一次操作整体撤销', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const a = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\nA');
+  const b = f.put('b.md', '---\ntype: diary\ncategory: "未分类"\n---\nB');
+  const result = await f.M.batchSetCategory([a, b, a], '工作');
+  assert.equal(result.changed, 2);
+  assert.equal(f.M.categoryUndoInfo().count, 2);
+  assert.equal(a.fm.category, '工作');
+  assert.equal(b.fm.category, '工作');
+  await f.M.undoLastCategoryChange();
+  assert.equal(a.fm.category, '生活');
+  assert.equal(b.fm.category, '未分类');
+});
+
+test('批量中途失败全部恢复，保留上一次成功归类的撤销记录', async () => {
+  const f = await fixture(['工作', '生活', '未分类'], { failDiaryPath: 'b.md' });
+  const a = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\nA');
+  const b = f.put('b.md', '---\ntype: diary\ncategory: "生活"\n---\nB');
+  await f.M.setCategory(a, '工作');
+  await assert.rejects(() => f.M.batchSetCategory([a, b], '未分类'));
+  assert.equal(a.fm.category, '工作');
+  assert.equal(b.fm.category, '生活');
+  assert.equal(f.M.categoryUndoInfo().target, '工作');
+  assert.equal(f.M.categoryUndoInfo().count, 1);
+});
+
+test('撤销发现某篇分类已被另行修改时，不覆盖它并回滚前面的撤销', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const a = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\nA');
+  const b = f.put('b.md', '---\ntype: diary\ncategory: "生活"\n---\nB');
+  await f.M.batchSetCategory([a, b], '工作');
+  b.fm.category = '未分类';
+  await assert.rejects(() => f.M.undoLastCategoryChange(), /修改|变化/);
+  assert.equal(a.fm.category, '工作');
+  assert.equal(b.fm.category, '未分类');
+  assert.equal(f.M.categoryUndoInfo().available, true);
+});
+
+test('撤销记录可以在重新载入核心后恢复', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\n正文');
+  await f.M.setCategory(diary, '工作');
+  const reloaded = await fixture(['工作', '生活', '未分类'], { storage: f.storage });
+  const copy = reloaded.put('a.md', diary.content);
+  assert.equal(reloaded.M.categoryUndoInfo().available, true);
+  await reloaded.M.undoLastCategoryChange();
+  assert.equal(copy.fm.category, '生活');
+});
+
+test('最近分类按使用顺序去重，常用分类按篇数排序且排除未分类', async () => {
+  const f = await fixture(['工作', '生活', '学习', '未分类']);
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "未分类"\n---\n正文');
+  await f.M.setCategory(diary, '工作');
+  await f.M.setCategory(diary, '生活');
+  await f.M.setCategory(diary, '工作');
+  const quick = f.M.quickCategories([{ category: '学习' }, { category: '学习' }, { category: '未分类' }]);
+  assert.deepEqual(quick.recent.slice(0, 2), ['工作', '生活']);
+  assert.equal(quick.frequent[0], '学习');
+  assert.equal(quick.frequent.includes('未分类'), false);
+});
+
+test('分类结构改变后清除旧撤销，最近分类随改名更新', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const diary = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\n正文');
+  await f.M.setCategory(diary, '工作');
+  const result = await f.M.renameCategory('工作', '事务', [{ file: { path: 'a.md' }, category: '工作' }]);
+  assert.equal(result.ok, true);
+  assert.equal(f.M.categoryUndoInfo().available, false);
+  assert.equal(f.M.quickCategories([]).recent[0], '事务');
+});
+
+test('批量归类预检缺失笔记，不先写入其余日记', async () => {
+  const f = await fixture(['工作', '生活', '未分类']);
+  const a = f.put('a.md', '---\ntype: diary\ncategory: "生活"\n---\nA');
+  await assert.rejects(() => f.M.batchSetCategory([a, { path: 'missing.md' }], '工作'));
+  assert.equal(a.fm.category, '生活');
+  assert.equal(f.M.categoryUndoInfo().available, false);
+});

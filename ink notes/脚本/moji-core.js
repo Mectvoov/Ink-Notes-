@@ -5,7 +5,8 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  if (window[KEY]) return;
+  const VERSION = 5;
+  if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
   const HUB_DIR = "ink notes/分类/";
@@ -18,7 +19,9 @@
   const NAME_MAX = 8;
   const SEP = "/";
   const LEVEL_MAX = 4;
-  const HUB_MARK = "<!-- moji-hub:v3 -->";
+  const HUB_MARK = "<!-- moji-hub:v4 -->";
+  const HUB_START = "<!-- moji-generated:start -->";
+  const HUB_END = "<!-- moji-generated:end -->";
   const FALLBACK_CATEGORIES = ["生活", "工作", "学习", "灵感", HOLE];
   const WEEKDAYS_LONG = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
   const WEEKDAYS_SHORT = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -238,6 +241,10 @@
     return splitPath(value).join(" / ");
   }
 
+  function categorySearchKey(value) {
+    return canonicalName(value).toLocaleLowerCase();
+  }
+
   function isUnder(value, ancestor) {
     const name = String(value === null || value === undefined ? "" : value).trim();
     const root = String(ancestor === null || ancestor === undefined ? "" : ancestor).trim();
@@ -387,6 +394,13 @@
     return output;
   }
 
+  /* 分类树的 name → node 表（已含配置里还没有日记的分类） */
+  function categoryNodeMap(pages) {
+    const map = new Map();
+    flattenTree(categoryTree(pages)).forEach(node => map.set(node.name, node));
+    return map;
+  }
+
   function hubLink(name) {
     return HUB_DIR + name;
   }
@@ -412,6 +426,7 @@
       "  - moji-index",
       "---",
       "",
+      HUB_START,
       HUB_MARK,
       "",
       '<div class="mj-index-heading"><span class="mj-hub-crumb">'
@@ -423,53 +438,236 @@
       'WHERE type = "diary" AND (category = "' + name + '" OR startswith(category, "' + name + '/"))',
       "SORT date DESC, time DESC",
       FENCE,
+      "",
+      HUB_END,
       ""
     ].join("\n");
   }
 
-  async function ensureFolder(path) {
-    if (!path || app.vault.getAbstractFileByPath(path)) return;
+  let categoryMutationBusy = false;
+
+  function errorText(error) {
+    return error && error.message ? error.message : String(error);
+  }
+
+  const CATEGORY_STATE_KEY = "moji-category-tools-v1";
+  const CATEGORY_FIELDS = ["category", "category_ref"];
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const categoryState = loadCategoryState();
+
+  function loadCategoryState() {
+    const empty = { version: 1, recent: [], undo: null };
     try {
-      await app.vault.createFolder(path);
-    } catch (err) {
-      /* 并发创建或已存在都无碍 */
+      const stored = app.loadLocalStorage ? app.loadLocalStorage(CATEGORY_STATE_KEY) : null;
+      if (!stored || stored.version !== 1) return empty;
+      empty.recent = Array.isArray(stored.recent)
+        ? Array.from(new Set(stored.recent.filter(name => typeof name === "string" && !nameIssue(name)).map(canonicalName))).slice(0, 6) : [];
+      const record = stored.undo;
+      if (record && typeof record.target === "string" && !nameIssue(record.target)
+        && Array.isArray(record.changes) && record.changes.length
+        && record.changes.every(change => typeof change.path === "string" && change.path.endsWith(".md")
+          && Array.isArray(change.before) && change.before.length === 2
+          && CATEGORY_FIELDS.every(key => change.before.some(item => item.key === key && typeof item.present === "boolean")))) {
+        empty.undo = clone(record);
+      }
+    } catch (error) {
+      console.warn("墨记：分类使用记录未能读取", error);
+    }
+    return empty;
+  }
+
+  function saveCategoryState() {
+    try {
+      if (app.saveLocalStorage) app.saveLocalStorage(CATEGORY_STATE_KEY, clone(categoryState));
+    } catch (error) {
+      /* 不把本机偏好存储失败误报为日记写入失败；本次运行仍可撤销。 */
+      console.warn("墨记：分类使用记录仅在本次运行有效", error);
     }
   }
 
-  async function ensureHubFolders(name) {
+  function categoryUndoInfo() {
+    const record = categoryState.undo;
+    return { available: !!record, count: record ? record.changes.length : 0, target: record ? record.target : "" };
+  }
+
+  function quickCategories(pages) {
+    const available = new Set(categories(pages).filter(name => name !== HOLE));
+    const recent = categoryState.recent.filter(name => available.has(name)).slice(0, 3);
+    const frequent = Array.from(countByCategory(pages).entries())
+      .filter(([name, count]) => count > 0 && available.has(name) && !recent.includes(name))
+      .sort((a, b) => b[1] - a[1]).slice(0, 4).map(([name]) => name);
+    return { recent, frequent };
+  }
+
+  function structureChanged(from, to) {
+    categoryState.recent = Array.from(new Set(categoryState.recent
+      .map(name => isUnder(name, from) ? (to ? to + name.slice(from.length) : "") : name).filter(Boolean)));
+    categoryState.undo = null;
+    saveCategoryState();
+  }
+
+  async function trashCategoryFile(file) {
+    if (app.fileManager.trashFile) return app.fileManager.trashFile(file);
+    if (app.vault.trash) return app.vault.trash(file, true);
+    throw new Error("无法使用回收站，已停止删除");
+  }
+
+  /* 运行期失败逆序撤销；日记只恢复分类字段，避免覆盖正在编辑的正文。 */
+  async function categoryTransaction(work) {
+    if (categoryMutationBusy) throw new Error("分类正在保存，请稍后重试");
+    categoryMutationBusy = true;
+    const undo = [];
+    const remembered = new Set();
+    const created = new Set();
+    const tx = {
+      async remember(file) {
+        if (remembered.has(file) || created.has(file)) return;
+        await flushEditor(file);
+        const raw = await app.vault.read(file);
+        const originalPath = file.path;
+        remembered.add(file);
+        undo.push(async () => {
+          const current = app.vault.getAbstractFileByPath(file.path);
+          if (current && current !== file) throw new Error("恢复路径被占用：" + file.path);
+          if (current) await app.vault.modify(current, raw);
+          else await app.vault.create(originalPath, raw);
+        });
+      },
+      created(file) {
+        created.add(file);
+        undo.push(async () => {
+          const current = app.vault.getAbstractFileByPath(file.path);
+          if (!current) return;
+          if (current !== file || (current.children && current.children.length)) {
+            throw new Error("新增路径已有其他内容，未回收：" + file.path);
+          }
+          await trashCategoryFile(file);
+        });
+      },
+      async move(file, path) {
+        await tx.remember(file);
+        const originalPath = file.path;
+        await app.fileManager.renameFile(file, path);
+        undo.push(() => app.fileManager.renameFile(file, originalPath));
+      },
+      async fields(file, keys, update) {
+        let previous;
+        await app.fileManager.processFrontMatter(file, data => {
+          previous = keys.map(key => ({
+            key, present: Object.prototype.hasOwnProperty.call(data, key),
+            value: data[key] === undefined ? undefined : JSON.parse(JSON.stringify(data[key]))
+          }));
+          update(data);
+        });
+        undo.push(() => app.fileManager.processFrontMatter(file, data => {
+          previous.forEach(item => {
+            if (item.present) data[item.key] = item.value;
+            else delete data[item.key];
+          });
+        }));
+        return previous;
+      }
+    };
+    try {
+      return await work(tx);
+    } catch (error) {
+      const failures = [];
+      for (const restore of undo.reverse()) {
+        try { await restore(); } catch (failure) { failures.push(errorText(failure)); }
+      }
+      const detail = failures.length
+        ? "；自动恢复不完整，请勿重复操作：" + failures.join("；")
+        : undo.length ? "（已撤销本次更改）" : "";
+      const failure = new Error("分类操作失败：" + errorText(error) + detail);
+      failure.recoveryIncomplete = failures.length > 0;
+      throw failure;
+    } finally {
+      categoryMutationBusy = false;
+    }
+  }
+
+  async function ensureFolder(path, tx) {
+    if (!path) return;
+    const existing = app.vault.getAbstractFileByPath(path);
+    if (existing) {
+      if (!existing.children) throw new Error("目录路径被文件占用：" + path);
+      return;
+    }
+    try {
+      const folder = await app.vault.createFolder(path);
+      if (tx) tx.created(folder);
+    } catch (err) {
+      if (!app.vault.getAbstractFileByPath(path)?.children) throw err;
+    }
+  }
+
+  async function ensureHubFolders(name, tx) {
     const parts = splitPath(name);
     parts.pop();
     let current = HUB_DIR.replace(/\/+$/, "");
     for (const part of parts) {
       current += SEP + part;
-      await ensureFolder(current);
+      await ensureFolder(current, tx);
     }
   }
 
-  async function writeHub(name) {
-    await ensureHubFolders(name);
-    const path = hubPath(name);
-    const text = hubText(name);
-    const existing = app.vault.getAbstractFileByPath(path);
-    try {
-      if (existing) {
-        await app.vault.modify(existing, text);
-        return existing;
+  function managedHubContent(raw, name) {
+    const generated = hubText(name);
+    const block = generated.slice(generated.indexOf(HUB_START)).trimEnd();
+    const start = raw.indexOf(HUB_START);
+    const end = raw.indexOf(HUB_END);
+    if (start >= 0 || end >= 0) {
+      if (start < 0 || end < start || raw.indexOf(HUB_START, start + HUB_START.length) >= 0
+        || raw.indexOf(HUB_END, end + HUB_END.length) >= 0) {
+        throw new Error("分类页的自动区域标记不完整，已停止覆盖");
       }
-      return await app.vault.create(path, text);
-    } catch (err) {
-      return existing || null;
+      return raw.slice(0, start) + block + raw.slice(end + HUB_END.length);
     }
+    /* v3 只替换已知的生成区，区前区后的文字及属性保持不动。 */
+    const legacy = /<!-- moji-hub:v[123] -->\s*<div class="mj-index-heading">[^\r\n]*<\/div>\s*```dataview[^\r\n]*\r?\n[\s\S]*?\r?\n```/;
+    if (legacy.test(raw)) return raw.replace(legacy, () => block);
+    if (/<!-- moji-hub:v\d+ -->/.test(raw)) {
+      throw new Error("无法识别旧分类页的自动区域，已保留原文，请先检查该页面");
+    }
+    return raw.trimEnd() + "\n\n" + block + "\n";
   }
 
-  async function ensureHub(name) {
+  async function writeHub(name, tx) {
+    if (categoryMutationBusy && !tx) throw new Error("分类正在保存，请稍后重试");
+    await ensureHubFolders(name, tx);
+    const path = hubPath(name);
+    const existing = app.vault.getAbstractFileByPath(path);
+    if (!existing) {
+      const file = await app.vault.create(path, hubText(name));
+      if (tx) tx.created(file);
+      return file;
+    }
+    if (existing.extension !== "md") throw new Error("分类页路径被占用：" + path);
+    await flushEditor(existing);
+    managedHubContent(await app.vault.read(existing), name); // 先校验标记，避免半写入。
+    if (tx) await tx.remember(existing);
+    await app.fileManager.processFrontMatter(existing, data => {
+      data.type = "category";
+      data.category = name;
+      data.category_path = name;
+      data.category_level = depthOf(name);
+      data.parent_category = parentOf(name);
+      const classes = Array.isArray(data.cssclasses) ? data.cssclasses.slice()
+        : String(data.cssclasses || "").split(/\s+/).filter(Boolean);
+      if (!classes.includes("moji-index")) classes.push("moji-index");
+      data.cssclasses = classes;
+    });
+    await app.vault.process(existing, raw => managedHubContent(raw, name));
+    return existing;
+  }
+
+  async function ensureHub(name, tx) {
     const existing = app.vault.getAbstractFileByPath(hubPath(name));
-    if (!existing) return writeHub(name);
-    try {
-      const content = await app.vault.read(existing);
-      if (content.indexOf(HUB_MARK) < 0) return await writeHub(name);
-    } catch (err) {
-      /* 读不到就保持原样 */
+    if (categoryMutationBusy && !tx) return existing;
+    if (!existing) return writeHub(name, tx);
+    const content = await app.vault.read(existing);
+    if (!content.includes(HUB_MARK) || !content.includes(HUB_START) || !content.includes(HUB_END)) {
+      return writeHub(name, tx);
     }
     return existing;
   }
@@ -481,7 +679,7 @@
       const folder = app.vault.getAbstractFileByPath(path);
       if (!folder || !folder.children || folder.children.length) return;
       try {
-        await app.vault.delete(folder);
+        await trashCategoryFile(folder);
       } catch (err) {
         return;
       }
@@ -489,20 +687,15 @@
     }
   }
 
-  async function saveCategories(list) {
+  async function saveCategories(list, tx) {
     const ordered = sortCategories((list || []).filter(name => name && name !== HOLE));
     ordered.push(HOLE);
     const file = configFile();
-    if (file) {
-      try {
-        await app.fileManager.processFrontMatter(file, data => {
-          data.categories = ordered;
-        });
-      } catch (err) {
-        /* 配置写失败不影响单篇日记改分类 */
-      }
-    }
-    for (const name of ordered) await ensureHub(name);
+    if (!file) throw new Error("找不到分类配置，已停止保存");
+    for (const name of ordered) await ensureHub(name, tx);
+    const update = data => { data.categories = ordered; };
+    if (tx) await tx.fields(file, ["categories"], update);
+    else await app.fileManager.processFrontMatter(file, update);
     return ordered;
   }
 
@@ -520,20 +713,108 @@
     }
   }
 
-  async function setCategory(pageOrFile, name) {
+  async function writeCategory(pageOrFile, name, tx) {
+    if (categoryMutationBusy && !tx) throw new Error("分类正在保存，请稍后重试");
     const target = canonicalName(name);
-    if (!target) return false;
+    const issue = nameIssue(name);
+    if (issue) throw new Error(issue);
     const file = pageOrFile && pageOrFile.file
       ? app.vault.getAbstractFileByPath(pageOrFile.file.path)
       : pageOrFile;
-    if (!file) return false;
-    await ensureHub(target);
+    if (!file) throw new Error("日记已不存在，未保存分类");
+    await ensureHub(target, tx);
     await flushEditor(file);
-    await app.fileManager.processFrontMatter(file, data => {
+    const update = data => {
       data.category = target;
       data.category_ref = "[[" + hubLink(target) + "|" + categoryLabel(target) + "]]";
-    });
+    };
+    const previous = await tx.fields(file, CATEGORY_FIELDS, update);
+    return { path: file.path, before: previous };
+  }
+
+  function diaryFiles(items) {
+    if (!Array.isArray(items) || !items.length) throw new Error("请先选择日记");
+    const files = new Map();
+    for (const item of items) {
+      const path = typeof item === "string" ? item : item && (item.file ? item.file.path : item.path);
+      const file = path ? app.vault.getAbstractFileByPath(path) : null;
+      if (!file || file.extension !== "md") throw new Error("日记已不存在：" + (path || "未知路径"));
+      const front = app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!front || front.type !== "diary") throw new Error("所选文件不是日记：" + path);
+      files.set(path, file);
+    }
+    return Array.from(files.values());
+  }
+
+  async function applyCategoryChange(items, name, requireExisting) {
+    const target = canonicalName(name);
+    const issue = nameIssue(name);
+    if (issue) throw new Error(issue);
+    if (requireExisting && !categories(allPages()).includes(target)) throw new Error("目标分类已不存在，请重新选择");
+    let changes;
+    try {
+      changes = await categoryTransaction(async tx => {
+        const files = diaryFiles(items); // 所有路径先预检，避免选中已删除笔记时部分写入。
+        const output = [];
+        for (const file of files) {
+          const change = await writeCategory(file, target, tx);
+          const expected = { category: target, category_ref: "[[" + hubLink(target) + "|" + categoryLabel(target) + "]]" };
+          if (change.before.some(field => !field.present || field.value !== expected[field.key])) output.push(change);
+        }
+        return output;
+      });
+    } catch (error) {
+      if (error.recoveryIncomplete) { categoryState.undo = null; saveCategoryState(); }
+      throw error;
+    }
+    if (changes.length) {
+      categoryState.undo = { target, changes };
+      if (target !== HOLE) categoryState.recent = [target, ...categoryState.recent.filter(item => item !== target)].slice(0, 6);
+      saveCategoryState();
+      refresh();
+    }
+    return { changed: changes.length };
+  }
+
+  async function setCategory(pageOrFile, name, tx) {
+    if (tx) await writeCategory(pageOrFile, name, tx);
+    else await applyCategoryChange([pageOrFile], name, false);
     return true;
+  }
+
+  async function batchSetCategory(items, name) {
+    return applyCategoryChange(items, name, true);
+  }
+
+  async function undoLastCategoryChange() {
+    const record = categoryState.undo;
+    if (!record) throw new Error("没有可撤销的归类操作");
+    try {
+      await categoryTransaction(async tx => {
+        if (categoryState.undo !== record) throw new Error("撤销记录已变化，请刷新后重试");
+        const files = diaryFiles(record.changes.map(change => change.path));
+        for (let index = 0; index < files.length; index += 1) {
+          await flushEditor(files[index]);
+          await tx.fields(files[index], CATEGORY_FIELDS, data => {
+            const expectedRef = "[[" + hubLink(record.target) + "|" + categoryLabel(record.target) + "]]";
+            if (data.category !== record.target || data.category_ref !== expectedRef) {
+              throw new Error("日记分类已被另行修改，未覆盖：" + files[index].path);
+            }
+            record.changes[index].before.forEach(field => {
+              if (field.present) data[field.key] = field.value;
+              else delete data[field.key];
+            });
+          });
+        }
+      });
+    } catch (error) {
+      if (error.recoveryIncomplete) { categoryState.undo = null; saveCategoryState(); }
+      throw error;
+    }
+    categoryState.undo = null;
+    saveCategoryState();
+    refresh();
+    return { changed: record.changes.length };
   }
 
   /* parent 为空时 rawName 可以自带层级（工作/会议）；parent 有值时按父级拼接 */
@@ -541,14 +822,21 @@
     const base = canonicalName(parent);
     const raw = String(rawName === null || rawName === undefined ? "" : rawName).trim();
     const name = base && raw.indexOf(SEP) < 0 ? canonicalName(base + SEP + raw) : canonicalName(raw);
-    const issue = nameIssue(name);
+    const issue = nameIssue(raw) || nameIssue(name);
     if (issue) return { ok: false, error: issue };
-    const current = categories(pages);
-    if (current.indexOf(name) >= 0) return { ok: false, error: "\u5206\u7c7b\u5df2\u5b58\u5728" };
-    const next = current.filter(item => item !== HOLE).concat([name]);
-    const list = await saveCategories(next);
-    refresh();
-    return { ok: true, list, name };
+    try {
+      const result = await categoryTransaction(async tx => {
+        const current = categories(pages);
+        if (current.includes(name)) return { ok: false, error: "分类已存在" };
+        const next = current.filter(item => item !== HOLE).concat([name]);
+        const list = await saveCategories(next, tx);
+        return { ok: true, list, name };
+      });
+      if (result.ok) refresh();
+      return result;
+    } catch (error) {
+      return { ok: false, error: errorText(error) };
+    }
   }
 
   async function renameCategory(oldName, rawName, pages) {
@@ -556,76 +844,89 @@
     const raw = String(rawName === null || rawName === undefined ? "" : rawName).trim();
     if (!from || from === HOLE) return { ok: false, error: "\u672a\u5206\u7c7b\u4e0d\u53ef\u6539\u540d" };
     const name = raw.indexOf(SEP) >= 0 ? canonicalName(raw) : canonicalName(joinPath([parentOf(from), raw]));
-    const issue = nameIssue(name);
+    const issue = nameIssue(raw) || nameIssue(name);
     if (issue) return { ok: false, error: issue };
-    const current = categories(pages);
-    if (name === from) return { ok: true, list: current };
-    if (current.indexOf(name) >= 0) return { ok: false, error: "\u5df2\u6709\u540c\u540d\u5206\u7c7b" };
-    if (isUnder(name, from) || isUnder(from, name)) return { ok: false, error: "\u4e0d\u80fd\u79fb\u52a8\u5230\u81ea\u8eab\u6216\u5b50\u5206\u7c7b\u4e0b" };
+    try {
+      const result = await categoryTransaction(async tx => {
+        const current = categories(pages);
+        if (!current.includes(from)) return { ok: false, error: "分类已不存在，请刷新后重试" };
+        if (name === from) return { ok: true, list: current };
+        if (current.indexOf(name) >= 0) return { ok: false, error: "\u5df2\u6709\u540c\u540d\u5206\u7c7b" };
+        if (isUnder(name, from) || isUnder(from, name)) return { ok: false, error: "\u4e0d\u80fd\u79fb\u52a8\u5230\u81ea\u8eab\u6216\u5b50\u5206\u7c7b\u4e0b" };
 
-    const affected = current.filter(item => isUnder(item, from));
-    const remap = item => name + item.slice(from.length);
+        const affected = current.filter(item => isUnder(item, from));
+        const remap = item => name + item.slice(from.length);
 
-    /* 1. 分类页按新路径搬家，深层的先建目录 */
-    for (const item of affected.slice().sort((a, b) => depthOf(a) - depthOf(b))) {
-      const target = remap(item);
-      await ensureHubFolders(target);
-      const sourceHub = app.vault.getAbstractFileByPath(hubPath(item));
-      if (sourceHub && !app.vault.getAbstractFileByPath(hubPath(target))) {
-        try {
-          await app.fileManager.renameFile(sourceHub, hubPath(target));
-        } catch (err) {
-          return { ok: false, error: "\u5206\u7c7b\u9875\u6539\u540d\u5931\u8d25" };
+        /* 整棵子树先校验，再执行任何写入或搬家。 */
+        for (const item of affected) {
+          const target = remap(item);
+          const problem = nameIssue(target);
+          if (problem) return { ok: false, error: categoryLabel(target) + "：" + problem };
+          if (app.vault.getAbstractFileByPath(hubPath(target))) {
+            return { ok: false, error: "目标分类页已存在，未覆盖：" + hubPath(target) };
+          }
         }
-      }
-    }
 
-    /* 2. 日记分类（含子分类）改到新路径 */
-    for (const page of (pages || []).filter(item => isUnder(canonicalName(item && item.category), from))) {
-      await setCategory(page, remap(canonicalName(page.category)));
-    }
+        /* 1. 分类页按新路径搬家，深层的先建目录 */
+        for (const item of affected.slice().sort((a, b) => depthOf(a) - depthOf(b))) {
+          const target = remap(item);
+          await ensureHubFolders(target, tx);
+          const sourceHub = app.vault.getAbstractFileByPath(hubPath(item));
+          if (sourceHub) await tx.move(sourceHub, hubPath(target));
+        }
 
-    /* 3. 配置清单与分类页内容 */
-    const list = await saveCategories(current.map(item => (isUnder(item, from) ? remap(item) : item)));
-    for (const item of affected.map(remap)) {
-      try {
-        await writeHub(item);
-      } catch (err) {
-        /* 内容刷新失败不影响链接 */
+        /* 2. 日记分类（含子分类）改到新路径 */
+        for (const page of (pages || []).filter(item => isUnder(canonicalName(item && item.category), from))) {
+          await setCategory(page, remap(canonicalName(page.category)), tx);
+        }
+
+        /* 3. 配置清单与分类页内容 */
+        const list = await saveCategories(current.map(item => (isUnder(item, from) ? remap(item) : item)), tx);
+        for (const item of affected.map(remap)) {
+          await writeHub(item, tx);
+        }
+        return { ok: true, list };
+      });
+      if (result.ok) {
+        if (name !== from) structureChanged(from, name);
+        await cleanupFolders(from);
+        refresh();
       }
+      return result;
+    } catch (error) {
+      return { ok: false, error: errorText(error) };
     }
-    await cleanupFolders(from);
-    refresh();
-    return { ok: true, list };
   }
 
   async function removeCategory(name, pages) {
     const target = canonicalName(name);
     if (!target || target === HOLE) return false;
-    const current = categories(pages);
-    const victims = current.filter(item => isUnder(item, target));
-    const descendants = victims.filter(item => item !== target);
-    const affected = (pages || []).filter(page => isUnder(canonicalName(page && page.category), target));
-    const message = "\u5220\u9664\u5206\u7c7b\u201c" + categoryLabel(target) + "\u201d\uff1f"
-      + (descendants.length ? "\u5176\u4e0b " + descendants.length + " \u4e2a\u5b50\u5206\u7c7b\u4e00\u5e76\u5220\u9664\u3002" : "")
-      + (affected.length ? affected.length + " \u7bc7\u65e5\u8bb0\u5c06\u79fb\u5230\u201c\u672a\u5206\u7c7b\u201d\u3002" : "");
-    if (!window.confirm(message)) return false;
-    for (const page of affected) await setCategory(page, HOLE);
-    for (const item of victims.slice().sort((a, b) => depthOf(b) - depthOf(a))) {
-      const hub = app.vault.getAbstractFileByPath(hubPath(item));
-      if (hub) {
-        try {
-          if (app.fileManager.trashFile) await app.fileManager.trashFile(hub);
-          else await app.vault.delete(hub, true);
-        } catch (err) {
-          /* 删不掉就留着 */
+    const result = await categoryTransaction(async tx => {
+      const current = categories(pages);
+      const victims = current.filter(item => isUnder(item, target));
+      const descendants = victims.filter(item => item !== target);
+      const affected = (pages || []).filter(page => isUnder(canonicalName(page && page.category), target));
+      const message = "\u5220\u9664\u5206\u7c7b\u201c" + categoryLabel(target) + "\u201d\uff1f"
+        + (descendants.length ? "\u5176\u4e0b " + descendants.length + " \u4e2a\u5b50\u5206\u7c7b\u4e00\u5e76\u5220\u9664\u3002" : "")
+        + (affected.length ? affected.length + " \u7bc7\u65e5\u8bb0\u5c06\u79fb\u5230\u201c\u672a\u5206\u7c7b\u201d\u3002" : "");
+      if (!window.confirm(message)) return false;
+      for (const page of affected) await setCategory(page, HOLE, tx);
+      for (const item of victims.slice().sort((a, b) => depthOf(b) - depthOf(a))) {
+        const hub = app.vault.getAbstractFileByPath(hubPath(item));
+        if (hub) {
+          await tx.remember(hub);
+          await trashCategoryFile(hub);
         }
       }
+      await saveCategories(current.filter(item => !isUnder(item, target)), tx);
+      return true;
+    });
+    if (result) {
+      structureChanged(target, "");
+      await cleanupFolders(target);
+      refresh();
     }
-    await cleanupFolders(target);
-    await saveCategories(current.filter(item => !isUnder(item, target)));
-    refresh();
-    return true;
+    return result;
   }
 
   async function deleteDiary(page) {
@@ -675,8 +976,13 @@
         clickEvent.preventDefault();
         clickEvent.stopPropagation();
         closeMenu();
-        await setCategory(page, path);
-        refresh();
+        try {
+          await setCategory(page, path);
+          refresh();
+        } catch (error) {
+          console.error("墨记：移动分类失败", error);
+          window.alert("移动分类失败：" + errorText(error));
+        }
       });
       menu.appendChild(item);
     });
@@ -708,7 +1014,7 @@
 
   function refresh() {
     try {
-      app.commands.executeCommandById("dataview:refresh-views");
+      app.commands.executeCommandById("dataview:dataview-force-refresh-views");
     } catch (err) {
       /* 刷新失败无碍 */
     }
@@ -784,6 +1090,7 @@
 
   const api = {
     KEY,
+    VERSION,
     CONFIG_PATH,
     HUB_DIR,
     DIARY_ROOT,
@@ -823,6 +1130,7 @@
     parentOf,
     leafOf,
     categoryLabel,
+    categorySearchKey,
     isUnder,
     nameIssue,
     configuredCategories,
@@ -831,6 +1139,7 @@
     countByCategory,
     categoryTree,
     flattenTree,
+    categoryNodeMap,
     hubLink,
     hubPath,
     hubText,
@@ -841,6 +1150,10 @@
     saveCategories,
     flushEditor,
     setCategory,
+    batchSetCategory,
+    undoLastCategoryChange,
+    categoryUndoInfo,
+    quickCategories,
     addCategory,
     renameCategory,
     removeCategory,

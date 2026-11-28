@@ -1,0 +1,304 @@
+(async () => {
+  const coreSource = await app.vault.adapter.read("ink notes/脚本/moji-core.js");
+  const pickerSource = await app.vault.adapter.read("ink notes/脚本/分类选择器.js");
+  const homeSource = await app.vault.adapter.read("ink notes/脚本/首页.js");
+  const indexSource = await app.vault.adapter.read("ink notes/脚本/索引.js");
+  const results = [];
+  const assert = (value, message) => { if (!value) throw new Error(message); };
+  const tick = () => new Promise(resolve => window.setTimeout(resolve, 0));
+  const test = async (name, task) => {
+    try { await task(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: error.message }); }
+  };
+  async function fixture() {
+    const doc = document.implementation.createHTMLDocument("分类 UI 隔离测试");
+    const listeners = new Map();
+    const vListeners = new Map();
+    const eventApi = map => ({
+      addEventListener: (type, fn) => {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      },
+      removeEventListener: (type, fn) => map.get(type)?.delete(fn)
+    });
+    const win = {
+      confirm: () => true,
+      innerWidth: 390, innerHeight: 844,
+      setTimeout: window.setTimeout.bind(window), clearTimeout: window.clearTimeout.bind(window),
+      visualViewport: { offsetTop: 0, height: 650, ...eventApi(vListeners) },
+      ...eventApi(listeners)
+    };
+    const config = { path: "ink notes/分类配置.md" };
+    const diary = { path: "test.md", extension: "md" };
+    const names = ["生活", "工作", "工作/AI", "甲/乙/丙/丁", "未分类"];
+    const mock = {
+      vault: { getAbstractFileByPath: p => p === config.path ? config : p === diary.path ? diary : null },
+      metadataCache: { getFileCache: f => ({ frontmatter: f === config ? { categories: names } : { type: "diary", category: "生活" } }) }
+    };
+    await new Function("app", "dv", "window", "document", coreSource.replace("(async () => {", "return (async () => {"))(mock, {}, win, doc);
+    const base = win.__MOJI_CORE__;
+    const M = win.__MOJI_CORE__ = {
+      ...base, allPages: () => [], ensureHub: async () => null,
+      setCategory: async () => true,
+      el: (tag, classes, text) => {
+        const el = doc.createElement(tag);
+        if (classes) el.className = classes;
+        if (text !== undefined) el.textContent = text;
+        return el;
+      },
+      link: (path, text, classes) => {
+        const link = doc.createElement("a");
+        link.textContent = text; link.className = classes || "";
+        return link;
+      }
+    };
+    const cleanup = [];
+    const render = async (source, component = true) => {
+      const host = doc.createElement("div");
+      doc.body.appendChild(host);
+      const callbacks = [];
+      const dv = {
+        container: host, current: () => ({ file: { path: "test.md" } }),
+        el: tag => { const el = doc.createElement(tag); host.appendChild(el); return el; }
+      };
+      if (component) dv.component = { register: fn => callbacks.push(fn) };
+      const unload = () => { callbacks.forEach(fn => fn()); host.remove(); };
+      cleanup.push(unload);
+      await new Function("dv", "app", "window", "document", "console", source.replace("(async () => {", "return (async () => {"))(
+        dv, mock, win, doc, { error: () => {} }
+      );
+      return { host, unload };
+    };
+    return {
+      M, mock, win, doc, listeners, vListeners, render,
+      picker: component => render(pickerSource, component),
+      home: () => render(homeSource),
+      index: () => render(indexSource),
+      cleanup: () => cleanup.forEach(fn => fn())
+    };
+  }
+
+  await test("选择器匹配带空格的完整路径", async () => {
+    const f = await fixture();
+    try {
+      const view = await f.picker();
+      view.host.querySelector(".mj-picker-current").click();
+      const input = f.doc.querySelector(".mj-category-search");
+      input.value = " 工作 / ai "; input.dispatchEvent(new Event("input"));
+      assert(f.doc.querySelectorAll(".mj-picker-node").length === 1, "未匹配展示路径");
+    } finally { f.cleanup(); }
+  });
+  await test("窗口或键盘视口变化时保留选择器", async () => {
+    const f = await fixture();
+    try {
+      const view = await f.picker();
+      view.host.querySelector(".mj-picker-current").click();
+      f.win.visualViewport.height = 260;
+      [...f.listeners.get("resize")].forEach(fn => fn({ type: "resize" }));
+      const panel = f.doc.querySelector(".mj-picker-panel");
+      assert(panel && !panel.hidden, "resize 意外关闭面板");
+      assert(parseFloat(panel.style.maxHeight) <= 236, "面板超出可用视口");
+    } finally { f.cleanup(); }
+  });
+  await test("Escape 关闭选择器", async () => {
+    const f = await fixture();
+    try {
+      const view = await f.picker();
+      view.host.querySelector(".mj-picker-current").click();
+      f.doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      assert(!f.doc.querySelector(".mj-picker-panel"), "Escape 未关闭");
+    } finally { f.cleanup(); }
+  });
+  await test("组件销毁清理面板和窗口监听", async () => {
+    const f = await fixture();
+    const view = await f.picker();
+    view.host.querySelector(".mj-picker-current").click();
+    view.unload();
+    assert(!f.doc.querySelector(".mj-picker-panel"), "残留面板");
+    assert([...f.listeners.values(), ...f.vListeners.values()].every(set => !set.size), "残留监听");
+  });
+  await test("再次渲染不会累加已打开面板的监听", async () => {
+    const f = await fixture();
+    try {
+      const a = await f.picker(); a.host.querySelector(".mj-picker-current").click();
+      const b = await f.picker(); b.host.querySelector(".mj-picker-current").click();
+      assert(f.listeners.get("resize").size === 1, "监听重复注册");
+      assert(f.doc.querySelectorAll(".mj-picker-panel").length === 1, "面板重复");
+    } finally { f.cleanup(); }
+  });
+  await test("无组件 API 时移除视图也会清理", async () => {
+    const f = await fixture();
+    const view = await f.picker(false);
+    view.host.querySelector(".mj-picker-current").click();
+    view.host.remove(); await tick();
+    assert(!f.doc.querySelector(".mj-picker-panel"), "回退清理未生效");
+    assert([...f.listeners.values()].every(set => !set.size), "回退清理残留监听");
+  });
+  await test("首页保存失败可见、保留输入且防止重复提交", async () => {
+    const f = await fixture();
+    try {
+      const day = { weekday: 6, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : "2026-11-28", minus() { return this; } };
+      f.M.date = () => day; f.M.isoDate = () => "2026-11-28";
+      let finish;
+      let writes = 0;
+      f.M.addCategory = () => { writes++; return new Promise(resolve => { finish = resolve; }); };
+      const view = await f.home();
+      const form = view.host.querySelector(".mj-category-add");
+      form.querySelector("input").value = "保留草稿";
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+      assert(writes === 1, "重复提交");
+      assert(form.querySelector("button").disabled, "未禁用保存按钮");
+      finish({ ok: false, error: "测试配置写入失败" }); await tick();
+      assert(view.host.querySelector(".mj-category-error")?.textContent.includes("配置写入失败"), "错误不可见");
+      assert(form.querySelector("input").value === "保留草稿", "失败后丢失输入");
+      assert(!form.querySelector("button").disabled, "失败后控件未恢复");
+    } finally { f.cleanup(); }
+  });
+  await test("首页与选择器共用路径搜索规则", async () => {
+    const f = await fixture();
+    try {
+      const day = { weekday: 6, toFormat: () => "2026-11-28", minus() { return this; } };
+      f.M.date = () => day; f.M.isoDate = () => "2026-11-28";
+      const view = await f.home();
+      const input = view.host.querySelector(".mj-category-search");
+      input.value = "工作 / ai"; input.dispatchEvent(new Event("input"));
+      assert(view.host.querySelectorAll(".mj-category-manage-name").length === 1, "首页路径搜索失败");
+      input.value = "甲/乙/丙/丁"; input.dispatchEvent(new Event("input"));
+      assert([...view.host.querySelectorAll("button")].some(b => b.textContent === "子类" && b.disabled), "四级分类仍可继续新建");
+    } finally { f.cleanup(); }
+  });
+
+  await test("最近与常用分类可以直接选择父分类", async () => {
+    const f = await fixture();
+    try {
+      f.M.quickCategories = () => ({ recent: ["工作"], frequent: ["生活"] });
+      let chosen = "";
+      f.M.setCategory = async (file, target) => { chosen = target; return true; };
+      const view = await f.picker();
+      view.host.querySelector(".mj-picker-current").click();
+      const buttons = f.doc.querySelectorAll(".mj-picker-quick button");
+      assert(buttons.length === 2, "缺少快捷分类");
+      buttons[0].click(); await tick();
+      assert(chosen === "工作", "快捷父分类未直接选中");
+    } finally { f.cleanup(); }
+  });
+
+  async function indexFixture() {
+    const f = await fixture();
+    const pages = Array.from({ length: 50 }, (_, i) => ({
+      type: "diary", date: "2026-11-28", category: i < 25 ? "工作" : "生活",
+      file: { path: "test-" + i + ".md", name: "日记" + i }
+    }));
+    const lookup = f.mock.vault.getAbstractFileByPath;
+    f.mock.vault.getAbstractFileByPath = path => /^test-\d+\.md$/.test(path) ? { path, extension: "md" } : lookup(path);
+    f.mock.vault.cachedRead = async () => "测试正文";
+    f.M.allPages = () => pages;
+    f.M.cachedExcerpt = async () => "测试正文";
+    f.M.date = () => ({ weekday: 6, toFormat: fmt => fmt === "dd" ? "28" : "2026-11-28" });
+    return { f, pages };
+  }
+
+  function chooseBulkTarget(host, path) {
+    const legacy = host.querySelector("select.mj-bulk-target");
+    if (legacy) {
+      legacy.value = path; legacy.dispatchEvent(new Event("change"));
+      return;
+    }
+    const parts = path.split("/");
+    parts.forEach((part, depth) => {
+      const select = host.querySelector('.mj-bulk-target-level[data-depth="' + depth + '"]');
+      assert(select, "缺少第 " + (depth + 1) + " 级选择器");
+      select.value = parts.slice(0, depth + 1).join("/");
+      select.dispatchEvent(new Event("change"));
+    });
+  }
+
+  await test("批量归类先预览确认，当前筛选全选包含未展开的日记", async () => {
+    const { f } = await indexFixture();
+    try {
+      let calls = 0;
+      let selected = [];
+      f.M.batchSetCategory = async (items, target) => { calls++; selected = items; return { changed: items.length }; };
+      const view = await f.index();
+      view.host.querySelector(".mj-bulk-toggle").click();
+      view.host.querySelector(".mj-bulk-select-visible").click();
+      chooseBulkTarget(view.host, "生活");
+      view.host.querySelector(".mj-bulk-preview-button").click();
+      assert(calls === 0, "预览阶段已经写入");
+      assert(view.host.querySelector(".mj-bulk-preview").textContent.includes("50"), "全选未包含分页外的日记");
+      view.host.querySelector(".mj-bulk-confirm").click(); await tick();
+      assert(calls === 1 && selected.length === 50, "确认后的批量参数不正确");
+    } finally { f.cleanup(); }
+  });
+
+  await test("切换筛选保留选择，改变目标后旧预览作废", async () => {
+    const { f } = await indexFixture();
+    try {
+      f.M.batchSetCategory = async () => { throw new Error("不应执行写入"); };
+      const view = await f.index();
+      view.host.querySelector(".mj-bulk-toggle").click();
+      const box = view.host.querySelector(".mj-entry-checkbox");
+      box.checked = true; box.dispatchEvent(new Event("change"));
+      view.host.querySelector('.mj-filter-chip[data-category="生活"]').click();
+      view.host.querySelector(".mj-bulk-select-visible").click();
+      assert(view.host.querySelector(".mj-bulk-selection-status").textContent.includes("26"), "筛选丢失先前选择");
+      chooseBulkTarget(view.host, "工作");
+      view.host.querySelector(".mj-bulk-preview-button").click();
+      chooseBulkTarget(view.host, "生活");
+      assert(view.host.querySelector(".mj-bulk-preview").hidden, "更换目标后仍可确认旧预览");
+    } finally { f.cleanup(); }
+  });
+
+  await test("索引提供独立的上次归类撤销入口", async () => {
+    const { f } = await indexFixture();
+    try {
+      let calls = 0;
+      f.M.categoryUndoInfo = () => ({ available: true, count: 2, target: "工作" });
+      f.M.undoLastCategoryChange = async () => { calls++; return { changed: 2 }; };
+      const view = await f.index();
+      view.host.querySelector(".mj-category-undo").click(); await tick();
+      assert(calls === 1, "撤销入口未调用撤销");
+    } finally { f.cleanup(); }
+  });
+  await test("批量目标每层只列直属子分类，且可停在父分类", async () => {
+    const { f } = await indexFixture();
+    try {
+      const view = await f.index();
+      view.host.querySelector(".mj-bulk-toggle").click();
+      view.host.querySelector(".mj-bulk-select-visible").click();
+      const root = view.host.querySelector(".mj-bulk-target-level") || view.host.querySelector(".mj-bulk-target");
+      const options = [...root.options].map(option => option.value);
+      assert(options.includes("工作") && !options.includes("工作/AI"), "一级选项混入子分类");
+      chooseBulkTarget(view.host, "工作");
+      const child = view.host.querySelector('.mj-bulk-target-level[data-depth="1"]');
+      assert(child && [...child.options].some(option => option.value === "工作/AI"), "未展开直属子分类");
+      assert(![...child.options].some(option => option.value === "生活"), "混入其他父级的分类");
+      view.host.querySelector(".mj-bulk-preview-button").click();
+      assert(view.host.querySelector(".mj-bulk-preview strong").textContent.includes("「工作」"), "不能直接归入父分类");
+      chooseBulkTarget(view.host, "工作/AI");
+      assert(view.host.querySelector(".mj-bulk-preview").hidden, "选子类后旧预览未清除");
+      view.host.querySelector(".mj-bulk-preview-button").click();
+      assert(view.host.querySelector(".mj-bulk-preview strong").textContent.includes("工作 / AI"), "子分类路径丢失");
+    } finally { f.cleanup(); }
+  });
+  await test("四级选择、切换父级和清空目标不会保留旧下级", async () => {
+    const { f } = await indexFixture();
+    try {
+      const view = await f.index();
+      view.host.querySelector(".mj-bulk-toggle").click();
+      view.host.querySelector(".mj-bulk-select-visible").click();
+      chooseBulkTarget(view.host, "甲/乙/丙/丁");
+      assert(view.host.querySelectorAll(".mj-bulk-target-level").length === 4, "四级路径未逐层展示");
+      view.host.querySelector(".mj-bulk-preview-button").click();
+      chooseBulkTarget(view.host, "生活");
+      assert(view.host.querySelectorAll(".mj-bulk-target-level").length === 1, "切换父分类后仍残留旧下级");
+      assert(view.host.querySelector(".mj-bulk-preview").hidden, "切换父级后仍可确认旧目标");
+      const root = view.host.querySelector(".mj-bulk-target-level");
+      root.value = ""; root.dispatchEvent(new Event("change"));
+      assert(view.host.querySelector(".mj-bulk-preview-button").disabled, "清空目标后仍可移动");
+      assert(view.host.querySelector(".mj-bulk-selection-status").textContent.includes("50"), "换目标时丢失所选日记");
+    } finally { f.cleanup(); }
+  });
+  return JSON.stringify({ passed: results.filter(r => r.ok).length, total: results.length, results });
+})();
