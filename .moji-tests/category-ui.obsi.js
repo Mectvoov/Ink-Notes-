@@ -300,5 +300,39 @@
       assert(view.host.querySelector(".mj-bulk-selection-status").textContent.includes("50"), "换目标时丢失所选日记");
     } finally { f.cleanup(); }
   });
+  for (const viewName of ["home", "index"]) {
+    await test((viewName === "home" ? "首页" : "索引") + "空正文预览分类，有正文保留摘要", async () => {
+      const f = await fixture();
+      try {
+        const samples = [
+          { raw: "", category: "生活", expected: "生活" },
+          { raw: "\n \t\n", category: "工作", expected: "工作" },
+          { raw: '---\ntype: diary\ncategory: "工作/AI"\n---\n', category: "工作/AI", expected: "工作 / AI" },
+          { raw: '---\ntype: diary\n---\n<div class="mj-entry-meta">分类等元数据</div>\n```dataviewjs\ndv.view("ink notes/脚本/分类选择器");\n```\n# 日记\n-\n%% 注释 %%', category: "工作/AI", expected: "工作 / AI" },
+          { raw: "![[图片.png]]", category: "生活", expected: "生活" },
+          { raw: "", expected: "未分类" },
+          { raw: "", category: "未分类", expected: "未分类" },
+          { raw: "这是正文，不应被分类替代。", category: "工作", expected: "这是正文，不应被分类替代。" },
+          { raw: "文".repeat(40), category: "生活", expected: "文".repeat(29) + "…" }
+        ];
+        const pages = samples.map((sample, i) => ({
+          type: "diary", date: "2026-11-20", category: sample.category,
+          file: { path: "preview-" + i + ".md", name: "预览" + i, raw: sample.raw }
+        }));
+        const lookup = f.mock.vault.getAbstractFileByPath;
+        f.mock.vault.getAbstractFileByPath = path => pages.find(page => page.file.path === path)?.file || lookup(path);
+        f.mock.vault.cachedRead = async file => file.raw;
+        f.M.allPages = () => pages;
+        f.M.resolveImage = () => null;
+        f.M.date = () => ({ weekday: 6, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : "2026-11-28", minus() { return this; } });
+        const view = await f[viewName]();
+        const links = [...view.host.querySelectorAll(".mj-index-link")];
+        assert(links.length === samples.length, "预览行数量不正确");
+        samples.forEach((sample, i) => {
+          assert(links[i].textContent === sample.expected, "样例 " + (i + 1) + "：预期「" + sample.expected + "」，实际「" + links[i].textContent + "」");
+        });
+      } finally { f.cleanup(); }
+    });
+  }
   return JSON.stringify({ passed: results.filter(r => r.ok).length, total: results.length, results });
 })();

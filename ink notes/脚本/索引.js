@@ -79,7 +79,7 @@
     dateBlock.appendChild(make("span", "mj-index-weekday", M.weekdayShort(day)));
 
     const copy = make("div", "mj-index-copy");
-    copy.appendChild(M.link(page.file.path, summary || "\u7a7a\u767d\u65e5\u8bb0", "mj-index-link"));
+    copy.appendChild(M.link(page.file.path, summary || M.categoryLabel(category), "mj-index-link"));
 
     const meta = make("div", "mj-index-meta");
     meta.appendChild(make("span", "", M.categoryLabel(category)));
