@@ -23,6 +23,7 @@
 
   const pages = M.allPages();
   const categoryList = M.categories(pages);
+  const categoryNodes = M.flattenTree(M.categoryTree(pages));
   const BATCH = 40;
   const ALL = "\u5168\u90e8";
 
@@ -40,7 +41,7 @@
     const day = M.date(M.pageDate(page));
     if (!day) continue;
 
-    const category = M.display(page.category);
+    const category = M.canonicalName(page.category) || M.HOLE;
     counts.set(category, (counts.get(category) || 0) + 1);
 
     const file = app.vault.getAbstractFileByPath(page.file.path);
@@ -67,7 +68,7 @@
     copy.appendChild(M.link(page.file.path, summary || "\u7a7a\u767d\u65e5\u8bb0", "mj-index-link"));
 
     const meta = make("div", "mj-index-meta");
-    meta.appendChild(make("span", "", category));
+    meta.appendChild(make("span", "", M.categoryLabel(category)));
     if (page.mood) meta.appendChild(make("span", "", String(page.mood)));
     if (page.weather) meta.appendChild(make("span", "", String(page.weather)));
     copy.appendChild(meta);
@@ -96,7 +97,7 @@
   const filterBar = make("div", "mj-index-filter");
   const filterHead = make("div", "mj-filter-head");
   filterHead.appendChild(make("span", "mj-filter-label", "\u5206\u7c7b\u67e5\u770b"));
-  filterHead.appendChild(make("span", "mj-filter-hint", "\u70b9\u4e00\u4e0b\u53ea\u770b\u8fd9\u4e00\u7c7b\uff0c\u518d\u70b9\u4e00\u4e0b\u56de\u5230\u5168\u90e8"));
+  filterHead.appendChild(make("span", "mj-filter-hint", "\u70b9\u4e00\u4e0b\u53ea\u770b\u8fd9\u4e00\u7c7b\uff08\u542b\u5b50\u5206\u7c7b\uff09\uff0c\u518d\u70b9\u4e00\u4e0b\u56de\u5230\u5168\u90e8"));
   filterBar.appendChild(filterHead);
 
   const chipRow = make("div", "mj-filter-chips");
@@ -106,10 +107,10 @@
   container.appendChild(filterBar);
   container.appendChild(listRegion);
 
-  const usedCategories = categoryList.filter(name => counts.has(name));
-  const ordered = usedCategories.slice();
+  const known = new Set(categoryNodes.map(node => node.name));
+  const extras = [];
   for (const [name] of counts) {
-    if (!ordered.includes(name)) ordered.push(name);
+    if (!known.has(name)) extras.push(name);
   }
 
   let activeCategory = null;
@@ -119,7 +120,7 @@
   let chips = [];
 
   function matches(entry) {
-    return !activeCategory || entry.category === activeCategory;
+    return !activeCategory || M.isUnder(entry.category, activeCategory);
   }
 
   function visibleEntries() {
@@ -177,34 +178,64 @@
     chipRow.replaceChildren();
     chips = [];
 
+    const allRow = make("div", "mj-filter-row mj-filter-row-all");
     const all = make("button", "mj-filter-chip", ALL + " " + entries.length);
     all.type = "button";
     all.dataset.category = "";
     all.addEventListener("click", () => pick(null));
-    chipRow.appendChild(all);
+    allRow.appendChild(all);
+    chipRow.appendChild(allRow);
     chips.push(all);
 
-    for (const name of ordered) {
-      const chip = make("button", "mj-filter-chip", name + " " + (counts.get(name) || 0));
+    const rows = [];
+    const rowFor = depth => {
+      if (!rows[depth]) {
+        const row = make("div", "mj-filter-row");
+        row.style.setProperty("--mj-depth", String(depth));
+        chipRow.appendChild(row);
+        rows[depth] = row;
+      }
+      return rows[depth];
+    };
+
+    for (const node of categoryNodes) {
+      const chip = make("button", "mj-filter-chip", node.leaf + " " + node.total);
       chip.type = "button";
-      chip.dataset.category = name;
-      chip.addEventListener("click", () => pick(activeCategory === name ? null : name));
-      chipRow.appendChild(chip);
+      chip.dataset.category = node.name;
+      chip.title = node.name + "\uff08\u672c\u7ea7 " + node.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + node.total + " \u7bc7\uff09";
+      if (node.children.length) chip.classList.add("is-ancestor");
+      if (node.depth > 1) chip.classList.add("is-child");
+      chip.addEventListener("click", () => pick(activeCategory === node.name ? null : node.name));
+      rowFor(Math.max(0, node.depth - 1)).appendChild(chip);
       chips.push(chip);
     }
 
+    for (const name of extras) {
+      const chip = make("button", "mj-filter-chip", M.categoryLabel(name) + " " + (counts.get(name) || 0));
+      chip.type = "button";
+      chip.dataset.category = name;
+      chip.addEventListener("click", () => pick(activeCategory === name ? null : name));
+      rowFor(Math.max(0, M.depthOf(name) - 1)).appendChild(chip);
+      chips.push(chip);
+    }
+
+    paintActive();
+  }
+
+  function paintActive() {
     for (const chip of chips) {
       const value = chip.dataset.category || null;
-      chip.classList.toggle("is-active", value === activeCategory);
+      chip.classList.toggle("is-active", activeCategory ? value === activeCategory : !value);
+      chip.classList.toggle(
+        "is-in-path",
+        !!activeCategory && !!value && value !== activeCategory && M.isUnder(activeCategory, value)
+      );
     }
   }
 
   function pick(name) {
     activeCategory = name;
-    for (const chip of chips) {
-      const value = chip.dataset.category || null;
-      chip.classList.toggle("is-active", value === activeCategory);
-    }
+    paintActive();
     renderList();
   }
 

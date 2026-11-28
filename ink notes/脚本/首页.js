@@ -77,7 +77,7 @@
   const todayNote = pageSet.get(today);
   if (todayNote) {
     const meta = make("div", "mj-today-meta");
-    meta.appendChild(make("span", "mj-chip", M.display(todayNote.category)));
+    meta.appendChild(make("span", "mj-chip", M.categoryLabel(todayNote.category) || M.HOLE));
     meta.appendChild(make("span", "mj-chip", M.display(todayNote.mood, "\u5fc3\u60c5\u672a\u8bb0\u5f55")));
     if (todayNote.weather) meta.appendChild(make("span", "mj-chip", M.display(todayNote.weather)));
     todayCopy.appendChild(meta);
@@ -142,7 +142,7 @@
       const copy = make("div", "mj-index-copy");
       copy.appendChild(M.link(page.file.path, summary || "\u7a7a\u767d\u65e5\u8bb0", "mj-index-link"));
       const meta = make("div", "mj-index-meta");
-      meta.appendChild(make("span", "", M.display(page.category)));
+      meta.appendChild(make("span", "", M.categoryLabel(page.category) || M.HOLE));
       if (page.mood) meta.appendChild(make("span", "", String(page.mood)));
       if (page.weather) meta.appendChild(make("span", "", String(page.weather)));
       copy.appendChild(meta);
@@ -180,31 +180,37 @@
   const categorySection = make("section", "mj-section mj-categories");
   const categoryHead = make("div", "mj-section-head");
   categoryHead.appendChild(make("h2", "", "\u5206\u7c7b\u7ba1\u7406"));
+  categoryHead.appendChild(make("span", "mj-section-hint", "\u5c42\u7ea7\u7528 \u201c/\u201d \u5206\u9694\uff0c\u6700\u591a " + M.LEVEL_MAX + " \u7ea7"));
   categorySection.appendChild(categoryHead);
 
   const categoryManager = make("div", "mj-category-manager");
   let editingCategory = null;
+  let addingParent = null;
   let categoryError = "";
+
+  function categoryInput(value, placeholder, limit) {
+    const input = make("input", "mj-category-input");
+    input.type = "text";
+    input.maxLength = limit || M.NAME_MAX;
+    if (value !== undefined && value !== null) input.value = value;
+    if (placeholder) input.placeholder = placeholder;
+    return input;
+  }
 
   function renderCategoryManager() {
     categoryManager.replaceChildren();
-    const counts = new Map();
-    pages.forEach(page => {
-      const category = M.display(page.category);
-      counts.set(category, (counts.get(category) || 0) + 1);
-    });
+    const nodes = M.flattenTree(M.categoryTree(pages));
 
     const list = make("div", "mj-category-manage-list");
-    M.categories(pages).forEach(category => {
+    nodes.forEach(node => {
+      const category = node.name;
       const item = make("div", "mj-category-manage-item");
+      item.style.setProperty("--mj-depth", String(Math.max(0, node.depth - 1)));
 
       if (category === editingCategory) {
         item.classList.add("is-editing");
         const editForm = make("form", "mj-category-edit-form");
-        const input = make("input", "mj-category-input");
-        input.type = "text";
-        input.maxLength = M.NAME_MAX;
-        input.value = category;
+        const input = categoryInput(node.leaf, "\u672c\u7ea7\u540d\u79f0\uff0c\u6216\u5b8c\u6574\u8def\u5f84", M.NAME_MAX * M.LEVEL_MAX + M.LEVEL_MAX - 1);
         input.setAttribute("aria-label", "\u65b0\u7684\u5206\u7c7b\u540d\u79f0");
         const save = make("button", "mj-small-action", "\u4fdd\u5b58");
         save.type = "submit";
@@ -217,7 +223,9 @@
         });
         editForm.addEventListener("submit", async event => {
           event.preventDefault();
-          const result = await M.renameCategory(category, input.value, pages);
+          const raw = input.value.trim();
+          const target = raw.indexOf(M.SEP) >= 0 ? raw : M.joinPath([M.parentOf(category), raw]);
+          const result = await M.renameCategory(category, target, pages);
           if (!result.ok) {
             categoryError = result.error;
             renderCategoryManager();
@@ -225,24 +233,38 @@
           }
           editingCategory = null;
           categoryError = "";
+          renderCategoryManager();
         });
-        editForm.appendChild(input);
-        editForm.appendChild(save);
-        editForm.appendChild(cancel);
+        editForm.append(input, save, cancel);
         item.appendChild(editForm);
         list.appendChild(item);
         return;
       }
 
-      item.appendChild(M.link(M.hubLink(category), category, "mj-category-manage-name"));
-      item.appendChild(make("span", "mj-category-manage-count", String(counts.get(category) || 0)));
+      if (node.depth > 1) item.appendChild(make("span", "mj-category-manage-branch", "\u2514"));
+      const link = M.link(M.hubLink(category), node.leaf, "mj-category-manage-name");
+      link.title = category;
+      item.appendChild(link);
+      const count = make("span", "mj-category-manage-count", String(node.total));
+      count.title = "\u672c\u7ea7 " + node.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + node.total + " \u7bc7";
+      item.appendChild(count);
 
       if (category !== M.HOLE) {
         const actions = make("div", "mj-category-manage-actions");
+        const addChild = make("button", "mj-small-action", "\u5b50\u7c7b");
+        addChild.type = "button";
+        addChild.title = "\u5728\u201c" + node.label + "\u201d\u4e0b\u65b0\u5efa\u5b50\u5206\u7c7b";
+        addChild.addEventListener("click", () => {
+          addingParent = category;
+          editingCategory = null;
+          categoryError = "";
+          renderCategoryManager();
+        });
         const rename = make("button", "mj-small-action", "\u6539\u540d");
         rename.type = "button";
         rename.addEventListener("click", () => {
           editingCategory = category;
+          addingParent = null;
           categoryError = "";
           renderCategoryManager();
         });
@@ -251,38 +273,73 @@
         remove.addEventListener("click", async () => {
           await M.removeCategory(category, pages);
         });
-        actions.appendChild(rename);
-        actions.appendChild(remove);
+        actions.append(addChild, rename, remove);
         item.appendChild(actions);
       }
       list.appendChild(item);
+
+      if (addingParent === category) {
+        item.classList.add("is-adding");
+        const addForm = make("form", "mj-category-add mj-category-add-child");
+        const input = categoryInput("", "\u201c" + node.leaf + "\u201d\u4e0b\u7684\u5b50\u5206\u7c7b\u540d\u79f0");
+        const add = make("button", "mj-small-action", "\u6dfb\u52a0");
+        add.type = "submit";
+        const cancel = make("button", "mj-small-action", "\u53d6\u6d88");
+        cancel.type = "button";
+        cancel.addEventListener("click", () => {
+          addingParent = null;
+          categoryError = "";
+          renderCategoryManager();
+        });
+        addForm.addEventListener("submit", async event => {
+          event.preventDefault();
+          const result = await M.addCategory(input.value, pages, category);
+          if (!result.ok) {
+            categoryError = result.error;
+            renderCategoryManager();
+            return;
+          }
+          addingParent = null;
+          categoryError = "";
+          renderCategoryManager();
+        });
+        addForm.append(input, add, cancel);
+        item.appendChild(addForm);
+        window.setTimeout(() => {
+          input.focus();
+          if (typeof item.scrollIntoView === "function") item.scrollIntoView({ block: "nearest" });
+        }, 0);
+      }
     });
 
     if (categoryError) categoryManager.appendChild(make("div", "mj-category-error", categoryError));
 
     const addForm = make("form", "mj-category-add");
-    const input = make("input", "mj-category-input");
-    input.type = "text";
-    input.maxLength = M.NAME_MAX;
-    input.placeholder = "\u65b0\u5206\u7c7b\u540d\u79f0";
+    const input = categoryInput("", "\u65b0\u5206\u7c7b\u540d\u79f0\uff08\u53ef\u7528 \u7236/\u5b50 \u5efa\u591a\u7ea7\uff09", M.NAME_MAX * M.LEVEL_MAX + M.LEVEL_MAX - 1);
     const add = make("button", "mj-action", "\u6dfb\u52a0");
     add.type = "submit";
-    addForm.appendChild(input);
-    addForm.appendChild(add);
+    addForm.append(input, add);
     addForm.addEventListener("submit", async event => {
       event.preventDefault();
       const result = await M.addCategory(input.value, pages);
       if (!result.ok) {
         categoryError = result.error;
         renderCategoryManager();
+        return;
       }
+      categoryError = "";
+      renderCategoryManager();
     });
 
-    categoryManager.appendChild(list);
-    categoryManager.appendChild(addForm);
+    categoryManager.append(list, addForm);
   }
 
   renderCategoryManager();
+  /* 旧版分类页升级到 v3（面包屑 + 含子分类查询），已有标记时只读一次不写盘 */
+  M.categories(pages).forEach(name => {
+    const task = M.ensureHub(name);
+    if (task && typeof task.catch === "function") task.catch(() => {});
+  });
   categorySection.appendChild(categoryManager);
   container.appendChild(categorySection);
 })();

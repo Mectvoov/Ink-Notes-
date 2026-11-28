@@ -16,6 +16,9 @@
   const HOLE = "未分类";
   const FENCE = String.fromCharCode(96).repeat(3);
   const NAME_MAX = 8;
+  const SEP = "/";
+  const LEVEL_MAX = 4;
+  const HUB_MARK = "<!-- moji-hub:v3 -->";
   const FALLBACK_CATEGORIES = ["生活", "工作", "学习", "灵感", HOLE];
   const WEEKDAYS_LONG = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
   const WEEKDAYS_SHORT = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -195,17 +198,80 @@
 
   /* ---------- 分类 ---------- */
 
-  function nameIssue(value) {
-    const name = value === null || value === undefined ? "" : String(value).trim();
+  /* 分类是一个用 SEP 连接的路径，例如「工作/项目/周会」，最多 LEVEL_MAX 级。
+   * 每级都是一段文件名安全的名称，hub 页按 分类/父/子.md 存放。 */
+
+  function splitPath(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .split(SEP)
+      .map(part => part.trim())
+      .filter(Boolean);
+  }
+
+  function joinPath(parts) {
+    return (parts || [])
+      .map(part => String(part === null || part === undefined ? "" : part).trim())
+      .filter(Boolean)
+      .join(SEP);
+  }
+
+  function canonicalName(value) {
+    return joinPath(splitPath(value));
+  }
+
+  function depthOf(value) {
+    return splitPath(value).length;
+  }
+
+  function parentOf(value) {
+    const parts = splitPath(value);
+    parts.pop();
+    return joinPath(parts);
+  }
+
+  function leafOf(value) {
+    const parts = splitPath(value);
+    return parts.length ? parts[parts.length - 1] : "";
+  }
+
+  function categoryLabel(value) {
+    return splitPath(value).join(" / ");
+  }
+
+  function isUnder(value, ancestor) {
+    const name = String(value === null || value === undefined ? "" : value).trim();
+    const root = String(ancestor === null || ancestor === undefined ? "" : ancestor).trim();
+    if (!name || !root) return false;
+    return name === root || name.indexOf(root + SEP) === 0;
+  }
+
+  function segmentIssue(value) {
+    const name = value;
     if (!name) return "名称不能为空";
-    if (name.length > NAME_MAX) return "名称最多 " + NAME_MAX + " 个字";
-    if (/[\\/:*?"<>|#^\[\]]/.test(name)) return '名称不能包含 \\ / : * ? " < > | # ^ [ ]';
+    if (name.length > NAME_MAX) return "每级名称最多 " + NAME_MAX + " 个字";
+    if (/[\\:*?"<>|#^\[\]]/.test(name)) return '名称不能包含 \\ : * ? " < > | # ^ [ ]';
     if (/[\u0000-\u001f\u007f]/.test(name)) return "名称不能包含控制字符";
     if (name === "." || name === "..") return "名称不可用";
     if (/^[.\-]/.test(name)) return "名称不能以 . 或 - 开头";
     if (/[. \u3000]$/.test(name)) return "名称不能以空格或 . 结尾";
     if (/\u3000/.test(name)) return "名称不能包含全角空格";
     return null;
+  }
+
+  function nameIssue(value) {
+    const raw = String(value === null || value === undefined ? "" : value).trim();
+    if (!raw) return "名称不能为空";
+    const parts = raw.split(SEP);
+    if (parts.length > 1) {
+      if (parts.length > LEVEL_MAX) return "最多 " + LEVEL_MAX + " 级分类";
+      if (parts.some(part => !part.trim())) return "分类层级不能有空段";
+      for (let index = 0; index < parts.length; index += 1) {
+        const issue = segmentIssue(parts[index].trim());
+        if (issue) return "第 " + (index + 1) + " 级：" + issue;
+      }
+      return null;
+    }
+    return segmentIssue(raw);
   }
 
   function configFile() {
@@ -216,22 +282,109 @@
     const file = configFile();
     const cache = file ? app.metadataCache.getFileCache(file) : null;
     const stored = cache && cache.frontmatter ? cache.frontmatter.categories : null;
-    if (Array.isArray(stored) && stored.length) return stored.map(String);
+    if (Array.isArray(stored) && stored.length) {
+      const list = [];
+      stored.forEach(item => {
+        const name = canonicalName(item);
+        if (name && list.indexOf(name) < 0) list.push(name);
+      });
+      if (list.length) return list;
+    }
     return FALLBACK_CATEGORIES.slice();
   }
 
-  function categories(pages) {
+  /* 父级永远排在子级前，同级保持原有顺序 */
+  function sortCategories(list) {
     const names = [];
-    const push = value => {
-      const name = value === null || value === undefined ? "" : String(value).trim();
+    (list || []).forEach(item => {
+      const name = canonicalName(item);
       if (name && names.indexOf(name) < 0) names.push(name);
+    });
+    const output = [];
+    const seen = new Set();
+    const visit = name => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      output.push(name);
+      names.forEach(child => {
+        if (parentOf(child) === name) visit(child);
+      });
+    };
+    names.forEach(name => {
+      const parent = parentOf(name);
+      if (!parent || names.indexOf(parent) < 0) visit(name);
+    });
+    names.forEach(visit);
+    return output;
+  }
+
+  function categories(pages) {
+    const collected = [];
+    const push = value => {
+      const name = canonicalName(value);
+      if (name && collected.indexOf(name) < 0) collected.push(name);
     };
     configuredCategories().forEach(push);
     (pages || []).forEach(page => push(page && page.category));
-    const holeIndex = names.indexOf(HOLE);
-    if (holeIndex >= 0) names.splice(holeIndex, 1);
-    names.push(HOLE);
-    return names;
+    /* 旧数据可能只有「工作/会议」而没有「工作」，补齐父级链 */
+    collected.slice().forEach(name => {
+      let parent = parentOf(name);
+      while (parent) {
+        if (collected.indexOf(parent) < 0) collected.push(parent);
+        parent = parentOf(parent);
+      }
+    });
+    const ordered = sortCategories(collected).filter(name => name !== HOLE);
+    ordered.push(HOLE);
+    return ordered;
+  }
+
+  function countByCategory(pages) {
+    const counts = new Map();
+    (pages || []).forEach(page => {
+      const name = canonicalName(page && page.category) || HOLE;
+      counts.set(name, (counts.get(name) || 0) + 1);
+    });
+    return counts;
+  }
+
+  /* [{ name, label, leaf, parent, depth, own, total, children }] 森林 */
+  function categoryTree(pages) {
+    const counts = countByCategory(pages);
+    const nodes = categories(pages).map(name => ({
+      name,
+      label: categoryLabel(name),
+      leaf: leafOf(name),
+      parent: parentOf(name),
+      depth: depthOf(name),
+      own: counts.get(name) || 0,
+      total: 0,
+      children: []
+    }));
+    const index = new Map();
+    nodes.forEach(node => index.set(node.name, node));
+    const roots = [];
+    nodes.forEach(node => {
+      const parent = node.parent ? index.get(node.parent) : null;
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+    });
+    const tally = node => {
+      node.total = node.own + node.children.reduce((sum, child) => sum + tally(child), 0);
+      return node.total;
+    };
+    roots.forEach(tally);
+    return roots;
+  }
+
+  function flattenTree(roots) {
+    const output = [];
+    const walk = node => {
+      output.push(node);
+      (node.children || []).forEach(walk);
+    };
+    (roots || []).forEach(walk);
+    return output;
   }
 
   function hubLink(name) {
@@ -243,39 +396,101 @@
   }
 
   function hubText(name) {
+    const parts = splitPath(name);
+    const crumbs = parts.map((part, index) => {
+      const path = joinPath(parts.slice(0, index + 1));
+      return "[[" + hubLink(path) + "|" + part + "]]";
+    });
     return [
       "---",
       "type: category",
       'category: "' + name + '"',
+      'category_path: "' + name + '"',
+      "category_level: " + parts.length,
+      'parent_category: "' + parentOf(name) + '"',
       "cssclasses:",
       "  - moji-index",
       "---",
       "",
-      '<div class="mj-index-heading"><span>' + name + "</span></div>",
+      HUB_MARK,
+      "",
+      '<div class="mj-index-heading"><span class="mj-hub-crumb">'
+        + crumbs.join(' <span class="mj-hub-sep">/</span> ') + "</span></div>",
       "",
       FENCE + "dataview",
-      'TABLE WITHOUT ID file.link AS "\u7b14\u8bb0", dateformat(date, "yyyy/MM/dd") AS "\u65e5\u671f", time AS "\u65f6\u95f4"',
+      'TABLE WITHOUT ID file.link AS "\u7b14\u8bb0", dateformat(date, "yyyy/MM/dd") AS "\u65e5\u671f", time AS "\u65f6\u95f4", category AS "\u5206\u7c7b"',
       'FROM "' + DIARY_ROOT + '"',
-      'WHERE type = "diary" AND category = "' + name + '"',
+      'WHERE type = "diary" AND (category = "' + name + '" OR startswith(category, "' + name + '/"))',
       "SORT date DESC, time DESC",
       FENCE,
       ""
     ].join("\n");
   }
 
-  async function ensureHub(name) {
-    const path = hubPath(name);
-    const existing = app.vault.getAbstractFileByPath(path);
-    if (existing) return existing;
+  async function ensureFolder(path) {
+    if (!path || app.vault.getAbstractFileByPath(path)) return;
     try {
-      return await app.vault.create(path, hubText(name));
+      await app.vault.createFolder(path);
     } catch (err) {
-      return null;
+      /* 并发创建或已存在都无碍 */
+    }
+  }
+
+  async function ensureHubFolders(name) {
+    const parts = splitPath(name);
+    parts.pop();
+    let current = HUB_DIR.replace(/\/+$/, "");
+    for (const part of parts) {
+      current += SEP + part;
+      await ensureFolder(current);
+    }
+  }
+
+  async function writeHub(name) {
+    await ensureHubFolders(name);
+    const path = hubPath(name);
+    const text = hubText(name);
+    const existing = app.vault.getAbstractFileByPath(path);
+    try {
+      if (existing) {
+        await app.vault.modify(existing, text);
+        return existing;
+      }
+      return await app.vault.create(path, text);
+    } catch (err) {
+      return existing || null;
+    }
+  }
+
+  async function ensureHub(name) {
+    const existing = app.vault.getAbstractFileByPath(hubPath(name));
+    if (!existing) return writeHub(name);
+    try {
+      const content = await app.vault.read(existing);
+      if (content.indexOf(HUB_MARK) < 0) return await writeHub(name);
+    } catch (err) {
+      /* 读不到就保持原样 */
+    }
+    return existing;
+  }
+
+  async function cleanupFolders(name) {
+    const parts = splitPath(name);
+    while (parts.length) {
+      const path = HUB_DIR.replace(/\/+$/, "") + SEP + parts.join(SEP);
+      const folder = app.vault.getAbstractFileByPath(path);
+      if (!folder || !folder.children || folder.children.length) return;
+      try {
+        await app.vault.delete(folder);
+      } catch (err) {
+        return;
+      }
+      parts.pop();
     }
   }
 
   async function saveCategories(list) {
-    const ordered = (list || []).filter(name => name && name !== HOLE);
+    const ordered = sortCategories((list || []).filter(name => name && name !== HOLE));
     ordered.push(HOLE);
     const file = configFile();
     if (file) {
@@ -306,21 +521,26 @@
   }
 
   async function setCategory(pageOrFile, name) {
+    const target = canonicalName(name);
+    if (!target) return false;
     const file = pageOrFile && pageOrFile.file
       ? app.vault.getAbstractFileByPath(pageOrFile.file.path)
       : pageOrFile;
-    if (!file || !name) return false;
-    await ensureHub(name);
+    if (!file) return false;
+    await ensureHub(target);
     await flushEditor(file);
     await app.fileManager.processFrontMatter(file, data => {
-      data.category = name;
-      data.category_ref = "[[" + hubLink(name) + "|" + name + "]]";
+      data.category = target;
+      data.category_ref = "[[" + hubLink(target) + "|" + categoryLabel(target) + "]]";
     });
     return true;
   }
 
-  async function addCategory(rawName, pages) {
-    const name = String(rawName === null || rawName === undefined ? "" : rawName).trim();
+  /* parent 为空时 rawName 可以自带层级（工作/会议）；parent 有值时按父级拼接 */
+  async function addCategory(rawName, pages, parent) {
+    const base = canonicalName(parent);
+    const raw = String(rawName === null || rawName === undefined ? "" : rawName).trim();
+    const name = base && raw.indexOf(SEP) < 0 ? canonicalName(base + SEP + raw) : canonicalName(raw);
     const issue = nameIssue(name);
     if (issue) return { ok: false, error: issue };
     const current = categories(pages);
@@ -328,64 +548,82 @@
     const next = current.filter(item => item !== HOLE).concat([name]);
     const list = await saveCategories(next);
     refresh();
-    return { ok: true, list };
+    return { ok: true, list, name };
   }
 
   async function renameCategory(oldName, rawName, pages) {
-    const name = String(rawName === null || rawName === undefined ? "" : rawName).trim();
-    if (oldName === HOLE) return { ok: false, error: "\u672a\u5206\u7c7b\u4e0d\u53ef\u6539\u540d" };
+    const from = canonicalName(oldName);
+    const raw = String(rawName === null || rawName === undefined ? "" : rawName).trim();
+    if (!from || from === HOLE) return { ok: false, error: "\u672a\u5206\u7c7b\u4e0d\u53ef\u6539\u540d" };
+    const name = raw.indexOf(SEP) >= 0 ? canonicalName(raw) : canonicalName(joinPath([parentOf(from), raw]));
     const issue = nameIssue(name);
     if (issue) return { ok: false, error: issue };
     const current = categories(pages);
-    if (name === oldName) return { ok: true, list: current };
+    if (name === from) return { ok: true, list: current };
     if (current.indexOf(name) >= 0) return { ok: false, error: "\u5df2\u6709\u540c\u540d\u5206\u7c7b" };
+    if (isUnder(name, from) || isUnder(from, name)) return { ok: false, error: "\u4e0d\u80fd\u79fb\u52a8\u5230\u81ea\u8eab\u6216\u5b50\u5206\u7c7b\u4e0b" };
 
-    const oldHub = app.vault.getAbstractFileByPath(hubPath(oldName));
-    const targetPath = hubPath(name);
-    try {
-      if (oldHub && !app.vault.getAbstractFileByPath(targetPath)) {
-        await app.fileManager.renameFile(oldHub, targetPath);
+    const affected = current.filter(item => isUnder(item, from));
+    const remap = item => name + item.slice(from.length);
+
+    /* 1. 分类页按新路径搬家，深层的先建目录 */
+    for (const item of affected.slice().sort((a, b) => depthOf(a) - depthOf(b))) {
+      const target = remap(item);
+      await ensureHubFolders(target);
+      const sourceHub = app.vault.getAbstractFileByPath(hubPath(item));
+      if (sourceHub && !app.vault.getAbstractFileByPath(hubPath(target))) {
+        try {
+          await app.fileManager.renameFile(sourceHub, hubPath(target));
+        } catch (err) {
+          return { ok: false, error: "\u5206\u7c7b\u9875\u6539\u540d\u5931\u8d25" };
+        }
       }
-    } catch (err) {
-      return { ok: false, error: "\u5206\u7c7b\u9875\u6539\u540d\u5931\u8d25" };
     }
-    const newHub = app.vault.getAbstractFileByPath(targetPath);
-    if (newHub) {
+
+    /* 2. 日记分类（含子分类）改到新路径 */
+    for (const page of (pages || []).filter(item => isUnder(canonicalName(item && item.category), from))) {
+      await setCategory(page, remap(canonicalName(page.category)));
+    }
+
+    /* 3. 配置清单与分类页内容 */
+    const list = await saveCategories(current.map(item => (isUnder(item, from) ? remap(item) : item)));
+    for (const item of affected.map(remap)) {
       try {
-        await app.vault.modify(newHub, hubText(name));
+        await writeHub(item);
       } catch (err) {
         /* 内容刷新失败不影响链接 */
       }
-    } else {
-      await ensureHub(name);
     }
-
-    for (const page of (pages || []).filter(item => String(item && item.category ? item.category : "") === oldName)) {
-      await setCategory(page, name);
-    }
-    const list = await saveCategories(current.map(item => (item === oldName ? name : item)));
+    await cleanupFolders(from);
     refresh();
     return { ok: true, list };
   }
 
   async function removeCategory(name, pages) {
-    if (!name || name === HOLE) return false;
-    const affected = (pages || []).filter(page => String(page && page.category ? page.category : "") === name);
-    const message = affected.length
-      ? "\u5220\u9664\u5206\u7c7b\u201c" + name + "\u201d\uff1f" + affected.length + " \u7bc7\u65e5\u8bb0\u5c06\u79fb\u5230\u201c\u672a\u5206\u7c7b\u201d\u3002"
-      : "\u5220\u9664\u5206\u7c7b\u201c" + name + "\u201d\uff1f";
+    const target = canonicalName(name);
+    if (!target || target === HOLE) return false;
+    const current = categories(pages);
+    const victims = current.filter(item => isUnder(item, target));
+    const descendants = victims.filter(item => item !== target);
+    const affected = (pages || []).filter(page => isUnder(canonicalName(page && page.category), target));
+    const message = "\u5220\u9664\u5206\u7c7b\u201c" + categoryLabel(target) + "\u201d\uff1f"
+      + (descendants.length ? "\u5176\u4e0b " + descendants.length + " \u4e2a\u5b50\u5206\u7c7b\u4e00\u5e76\u5220\u9664\u3002" : "")
+      + (affected.length ? affected.length + " \u7bc7\u65e5\u8bb0\u5c06\u79fb\u5230\u201c\u672a\u5206\u7c7b\u201d\u3002" : "");
     if (!window.confirm(message)) return false;
     for (const page of affected) await setCategory(page, HOLE);
-    const hub = app.vault.getAbstractFileByPath(hubPath(name));
-    if (hub) {
-      try {
-        if (app.fileManager.trashFile) await app.fileManager.trashFile(hub);
-        else await app.vault.delete(hub, true);
-      } catch (err) {
-        /* 删不掉就留着 */
+    for (const item of victims.slice().sort((a, b) => depthOf(b) - depthOf(a))) {
+      const hub = app.vault.getAbstractFileByPath(hubPath(item));
+      if (hub) {
+        try {
+          if (app.fileManager.trashFile) await app.fileManager.trashFile(hub);
+          else await app.vault.delete(hub, true);
+        } catch (err) {
+          /* 删不掉就留着 */
+        }
       }
     }
-    await saveCategories(categories(pages).filter(item => item !== name));
+    await cleanupFolders(target);
+    await saveCategories(current.filter(item => !isUnder(item, target)));
     refresh();
     return true;
   }
@@ -425,16 +663,19 @@
     menu.setAttribute("role", "menu");
     menu.appendChild(el("div", "mj-context-heading", "\u79fb\u52a8\u5230\u5206\u7c7b"));
 
-    const current = String(page && page.category ? page.category : HOLE);
+    const current = canonicalName(page && page.category) || HOLE;
     (list || categories([])).forEach(name => {
-      const item = el("button", "mj-context-item", name);
+      const path = canonicalName(name);
+      const item = el("button", "mj-context-item", depthOf(path) > 1 ? "\u2514 " + leafOf(path) : leafOf(path));
       item.type = "button";
-      if (name === current) item.classList.add("is-current");
+      item.title = categoryLabel(path);
+      item.style.paddingLeft = 10 + (depthOf(path) - 1) * 14 + "px";
+      if (path === current) item.classList.add("is-current");
       item.addEventListener("click", async clickEvent => {
         clickEvent.preventDefault();
         clickEvent.stopPropagation();
         closeMenu();
-        await setCategory(page, name);
+        await setCategory(page, path);
         refresh();
       });
       menu.appendChild(item);
@@ -552,6 +793,9 @@
     HOLE,
     FENCE,
     NAME_MAX,
+    SEP,
+    LEVEL_MAX,
+    HUB_MARK,
     FALLBACK_CATEGORIES,
     WEEKDAYS_LONG,
     WEEKDAYS_SHORT,
@@ -572,13 +816,28 @@
     resolveImage,
     el,
     link,
+    splitPath,
+    joinPath,
+    canonicalName,
+    depthOf,
+    parentOf,
+    leafOf,
+    categoryLabel,
+    isUnder,
     nameIssue,
     configuredCategories,
+    sortCategories,
     categories,
+    countByCategory,
+    categoryTree,
+    flattenTree,
     hubLink,
     hubPath,
     hubText,
+    writeHub,
     ensureHub,
+    ensureHubFolders,
+    cleanupFolders,
     saveCategories,
     flushEditor,
     setCategory,
