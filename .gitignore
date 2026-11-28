@@ -1,19 +1,59 @@
+# 本仓库只放「墨记」的脚本、模板、分类结构与说明。
+# 凡是个人内容（日记正文、附件、会话记录、本机路径配置）一律不入库。
+
+# ── 个人内容：日记正文与附件 ─────────────────────────────
+ink notes/日记/**
+ink notes/附件/**
+# 兜底：任何位置的日记正文命名模式（YYYY-MM-DD*.md）都不入库
+ink notes/**/日记/**
+ink notes/**/附件/**
+**/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]*.md
+# 只保留占位文件，让空目录仍能进库（必须放在所有忽略规则之后）
+!ink notes/日记/.gitkeep
+!ink notes/附件/.gitkeep
+!**/日记/.gitkeep
+!**/附件/.gitkeep
+
+# ── 个人内容：AI 会话、记忆与本机路径配置 ────────────────
+.claudian/
+.agents/
+.agent-presets/
+.dsh/
+.dsh-purge/
+.claude/
+# 其它 Agent 工具的会话/记忆目录
+**/sessions/
+**/.memory/
+
+# ── 本地插件（体积大、含个人设置）────────────────────────
+.obsidian/plugins/realclaudian/
+.obsidian/cache
+.obsidian/plugins/*/data.json.old
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/hotkeys.json
+.obsidian/appearance.backup.json
+
+# ── 系统与临时文件 ───────────────────────────────────────
 .DS_Store
 **/.DS_Store
 .trash/
-.obsidian/workspace.json
-.obsidian/workspace-mobile.json
-.obsidian/cache
-.obsidian/plugins/*/data.json.old
 *.tmp
-# 个人内容：日记正文与附件不入库
-ink notes/日记/**
-!ink notes/日记/.gitkeep
-ink notes/附件/**
-!ink notes/附件/.gitkeep
+*.log
+*.bak
+*~
+.idea/
+.vscode/
 
-# Claudian 会话与本地设置（含对话记录，不入库）
-.claudian/
-
-# 本地 AI 插件（体积大、含个人设置），不入库
-.obsidian/plugins/realclaudian/
+# ── 凭据：绝不入库 ───────────────────────────────────────
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*token*
+*credential*
+*secret*
+id_rsa*
+.credentials.yaml
