@@ -1,7 +1,7 @@
 /* 墨记 · 全部日记索引
  * 用法（ink notes/日记索引.md 内唯一一行）：dv.view("ink notes/脚本/索引")
  * 共用逻辑来自 ink notes/脚本/moji-core.js；摘要按 mtime 缓存，滚动分页渲染。
- * 顶部提供分类查看：点分类筛掉其它分类，再点一次回到全部。
+ * 顶部逐级浏览分类，支持路径返回与全局分类搜索。
  */
 (async () => {
   if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 5) {
@@ -114,8 +114,32 @@
   const filterBar = make("div", "mj-index-filter");
   const filterHead = make("div", "mj-filter-head");
   filterHead.appendChild(make("span", "mj-filter-label", "\u5206\u7c7b\u67e5\u770b"));
-  filterHead.appendChild(make("span", "mj-filter-hint", "\u70b9\u4e00\u4e0b\u53ea\u770b\u8fd9\u4e00\u7c7b\uff08\u542b\u5b50\u5206\u7c7b\uff09\uff0c\u518d\u70b9\u4e00\u4e0b\u56de\u5230\u5168\u90e8"));
+  filterHead.appendChild(make("span", "mj-filter-hint", "逐级进入分类，点击路径返回上级"));
   filterBar.appendChild(filterHead);
+
+  const searchRow = make("div", "mj-filter-search-row");
+  const categorySearch = make("input", "mj-filter-search");
+  categorySearch.type = "search";
+  categorySearch.placeholder = "搜索分类名称或完整路径";
+  categorySearch.setAttribute("aria-label", "搜索全部分类");
+  const clearSearch = make("button", "mj-small-action mj-filter-clear", "清除");
+  clearSearch.type = "button";
+  clearSearch.hidden = true;
+  searchRow.append(categorySearch, clearSearch);
+  filterBar.appendChild(searchRow);
+  const pathRow = make("nav", "mj-filter-path");
+  pathRow.setAttribute("aria-label", "当前分类路径");
+  filterBar.appendChild(pathRow);
+  const filterStatus = make("div", "mj-filter-status");
+  filterStatus.setAttribute("role", "status");
+  filterBar.appendChild(filterStatus);
+  categorySearch.addEventListener("input", () => { if (!bulkBusy) paintChips(); });
+  clearSearch.addEventListener("click", () => {
+    if (bulkBusy) return;
+    categorySearch.value = "";
+    paintChips();
+    categorySearch.focus();
+  });
 
   const chipRow = make("div", "mj-filter-chips");
   filterBar.appendChild(chipRow);
@@ -154,17 +178,10 @@
   container.appendChild(bulkTools);
   container.appendChild(listRegion);
 
-  const known = new Set(categoryNodes.map(node => node.name));
-  const extras = [];
-  for (const [name] of counts) {
-    if (!known.has(name)) extras.push(name);
-  }
-
   let activeCategory = null;
   let shown = 0;
   let moreButton = null;
   let lastMonth = "";
-  let chips = [];
   let bulkMode = false;
   let bulkBusy = false;
   let targetCategory = "";
@@ -233,7 +250,7 @@
       entry.row.classList.toggle("is-selected", selected.has(entry.page.file.path));
     });
     bulkTools.querySelectorAll("button, select").forEach(control => { control.disabled = bulkBusy; });
-    chips.forEach(chip => { chip.disabled = bulkBusy; });
+    filterBar.querySelectorAll("button, input").forEach(control => { control.disabled = bulkBusy; });
     if (moreButton) moreButton.disabled = bulkBusy;
     selectVisible.disabled = bulkBusy || !pool.length;
     clearSelection.disabled = bulkBusy || !selected.size;
@@ -366,67 +383,69 @@
   }
 
   function paintChips() {
-    chipRow.replaceChildren();
-    chips = [];
-
-    const allRow = make("div", "mj-filter-row mj-filter-row-all");
-    const all = make("button", "mj-filter-chip", ALL + " " + entries.length);
-    all.type = "button";
-    all.dataset.category = "";
-    all.addEventListener("click", () => pick(null));
-    allRow.appendChild(all);
-    chipRow.appendChild(allRow);
-    chips.push(all);
-
-    const rows = [];
-    const rowFor = depth => {
-      if (!rows[depth]) {
-        const row = make("div", "mj-filter-row");
-        row.style.setProperty("--mj-depth", String(depth));
-        chipRow.appendChild(row);
-        rows[depth] = row;
+    pathRow.replaceChildren();
+    const parts = M.splitPath(activeCategory);
+    [ALL, ...parts].forEach((part, i) => {
+      if (i) {
+        const separator = make("span", "mj-filter-separator", "›");
+        separator.setAttribute("aria-hidden", "true");
+        pathRow.appendChild(separator);
       }
-      return rows[depth];
-    };
+      const path = parts.slice(0, i).join(M.SEP);
+      const step = make("button", "mj-filter-path-step", part);
+      step.type = "button";
+      step.dataset.category = path;
+      if (i === parts.length) step.setAttribute("aria-current", "page");
+      step.disabled = bulkBusy;
+      step.addEventListener("click", () => pick(path || null));
+      pathRow.appendChild(step);
+    });
 
-    for (const node of categoryNodes) {
-      const chip = make("button", "mj-filter-chip", node.leaf + " " + node.total);
+    chipRow.replaceChildren();
+    const query = M.categorySearchKey(categorySearch.value);
+    clearSearch.hidden = !categorySearch.value;
+    const nodes = categoryNodes.filter(node => query
+      ? M.categorySearchKey(node.name).includes(query)
+      : M.parentOf(node.name) === (activeCategory || ""));
+    filterStatus.textContent = query
+      ? "找到 " + nodes.length + " 个分类 · 点击查看日记"
+      : activeCategory
+        ? "本级 " + (counts.get(activeCategory) || 0) + " 篇 · 含子分类共 " + visibleEntries().length + " 篇"
+        : "全部 " + entries.length + " 篇 · 选择分类逐级查看";
+    if (!nodes.length) {
+      chipRow.appendChild(make("div", "mj-filter-empty", query
+        ? "没有匹配的分类，试试其他名称或路径。"
+        : "已到最末级分类，可点击上方路径返回。"));
+      return;
+    }
+    const row = make("div", "mj-filter-row");
+    nodes.forEach(node => {
+      const label = query ? M.categoryLabel(node.name) : node.leaf;
+      const chip = make("button", "mj-filter-chip");
       chip.type = "button";
       chip.dataset.category = node.name;
-      chip.title = node.name + "\uff08\u672c\u7ea7 " + node.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + node.total + " \u7bc7\uff09";
-      if (node.children.length) chip.classList.add("is-ancestor");
-      if (node.depth > 1) chip.classList.add("is-child");
-      chip.addEventListener("click", () => pick(activeCategory === node.name ? null : node.name));
-      rowFor(Math.max(0, node.depth - 1)).appendChild(chip);
-      chips.push(chip);
-    }
-
-    for (const name of extras) {
-      const chip = make("button", "mj-filter-chip", M.categoryLabel(name) + " " + (counts.get(name) || 0));
-      chip.type = "button";
-      chip.dataset.category = name;
-      chip.addEventListener("click", () => pick(activeCategory === name ? null : name));
-      rowFor(Math.max(0, M.depthOf(name) - 1)).appendChild(chip);
-      chips.push(chip);
-    }
-
-    paintActive();
-  }
-
-  function paintActive() {
-    for (const chip of chips) {
-      const value = chip.dataset.category || null;
-      chip.classList.toggle("is-active", activeCategory ? value === activeCategory : !value);
-      chip.classList.toggle(
-        "is-in-path",
-        !!activeCategory && !!value && value !== activeCategory && M.isUnder(activeCategory, value)
-      );
-    }
+      chip.title = M.categoryLabel(node.name) + "（本级 " + node.own + " 篇，含子分类共 " + node.total + " 篇）";
+      chip.setAttribute("aria-label", "查看分类：" + M.categoryLabel(node.name) + "，" + node.total + " 篇");
+      chip.appendChild(make("span", "mj-filter-name", label));
+      chip.appendChild(make("span", "mj-filter-count", String(node.total)));
+      if (node.children.length) {
+        chip.classList.add("is-ancestor");
+        const arrow = make("span", "mj-filter-arrow", "›");
+        arrow.setAttribute("aria-hidden", "true");
+        chip.appendChild(arrow);
+      }
+      chip.disabled = bulkBusy;
+      chip.addEventListener("click", () => pick(node.name));
+      row.appendChild(chip);
+    });
+    chipRow.appendChild(row);
   }
 
   function pick(name) {
+    if (bulkBusy) return;
     activeCategory = name;
-    paintActive();
+    categorySearch.value = "";
+    paintChips();
     renderList();
     clearPreview();
     updateBulk();

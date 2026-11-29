@@ -300,6 +300,44 @@
       assert(view.host.querySelector(".mj-bulk-selection-status").textContent.includes("50"), "换目标时丢失所选日记");
     } finally { f.cleanup(); }
   });
+  await test("索引逐级浏览、面包屑返回与父分类汇总", async () => {
+    const { f } = await indexFixture();
+    try {
+      const { host } = await f.index();
+      const chip = name => host.querySelector('.mj-filter-chip[data-category="' + name + '"]');
+      assert(chip("工作") && !chip("工作/AI"), "顶层混入子分类");
+      chip("工作").click();
+      assert(chip("工作/AI") && !chip("生活"), "未仅列出当前层的直属子分类");
+      assert(host.querySelectorAll(".mj-index-entry").length === 25, "父分类未保留本级日记");
+      assert(host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "工作", "路径未标记当前位置");
+      chip("工作/AI").click();
+      assert(host.querySelector(".mj-filter-empty"), "叶分类缺少末级提示");
+      host.querySelector('.mj-filter-path-step[data-category="工作"]').click();
+      assert(chip("工作/AI"), "无法返回父级");
+      host.querySelector('.mj-filter-path-step[data-category=""]').click();
+      assert(chip("生活") && !chip("工作/AI"), "无法返回全部分类");
+      assert(host.querySelectorAll(".mj-index-entry").length === 40, "返回全部未恢复分页");
+    } finally { f.cleanup(); }
+  });
+  await test("索引分类全局路径搜索、空结果和清除", async () => {
+    const { f } = await indexFixture();
+    try {
+      const { host } = await f.index();
+      const search = host.querySelector(".mj-filter-search");
+      assert(search, "缺少分类搜索");
+      search.value = " 工作 / ai "; search.dispatchEvent(new Event("input"));
+      const result = host.querySelectorAll(".mj-filter-chip");
+      assert(result.length === 1 && result[0].textContent.includes("工作 / AI"), "未匹配完整路径或结果路径不清晰");
+      assert(host.querySelectorAll(".mj-index-entry").length === 40, "仅搜索分类就改变了日记筛选");
+      result[0].click();
+      assert(search.value === "", "选中结果后未退出搜索");
+      assert(host.querySelectorAll(".mj-filter-path-step").length === 3, "搜索后路径不完整");
+      search.value = "不存在"; search.dispatchEvent(new Event("input"));
+      assert(host.querySelector(".mj-filter-empty").textContent.includes("没有匹配"), "无搜索结果缺少提示");
+      host.querySelector(".mj-filter-clear").click();
+      assert(search.value === "" && host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "AI", "清除搜索丢失当前位置");
+    } finally { f.cleanup(); }
+  });
   for (const viewName of ["home", "index"]) {
     await test((viewName === "home" ? "首页" : "索引") + "空正文预览分类，有正文保留摘要", async () => {
       const f = await fixture();
