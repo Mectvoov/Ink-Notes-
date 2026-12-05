@@ -6,7 +6,7 @@
  *       补建分类 hub 页与目录。「＋ 新建分类」建在当前所进层级下。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 6) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {

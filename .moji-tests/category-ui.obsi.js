@@ -3,6 +3,7 @@
   const pickerSource = await app.vault.adapter.read("ink notes/脚本/分类选择器.js");
   const homeSource = await app.vault.adapter.read("ink notes/脚本/首页.js");
   const indexSource = await app.vault.adapter.read("ink notes/脚本/索引.js");
+  const hubSource = await app.vault.adapter.read("ink notes/脚本/分类页.js");
   const results = [];
   const assert = (value, message) => { if (!value) throw new Error(message); };
   const tick = () => new Promise(resolve => window.setTimeout(resolve, 0));
@@ -53,7 +54,7 @@
       }
     };
     const cleanup = [];
-    const render = async (source, component = true) => {
+    const render = async (source, component = true, inputArg = undefined) => {
       const host = doc.createElement("div");
       doc.body.appendChild(host);
       const callbacks = [];
@@ -64,8 +65,8 @@
       if (component) dv.component = { register: fn => callbacks.push(fn) };
       const unload = () => { callbacks.forEach(fn => fn()); host.remove(); };
       cleanup.push(unload);
-      await new Function("dv", "app", "window", "document", "console", source.replace("(async () => {", "return (async () => {"))(
-        dv, mock, win, doc, { error: () => {} }
+      await new Function("dv", "app", "window", "document", "console", "input", source.replace("(async () => {", "return (async () => {"))(
+        dv, mock, win, doc, { error: () => {} }, inputArg
       );
       return { host, unload };
     };
@@ -74,6 +75,7 @@
       picker: component => render(pickerSource, component),
       home: () => render(homeSource),
       index: () => render(indexSource),
+      hub: inputArg => render(hubSource, true, inputArg),
       cleanup: () => cleanup.forEach(fn => fn())
     };
   }
@@ -567,18 +569,45 @@
       f.cleanup();
     }
   });
-  for (const viewName of ["home", "index"]) {
-    await test((viewName === "home" ? "首页" : "索引") + "空正文预览分类，有正文保留摘要", async () => {
+  await test("分类页按当前分类含子分类筛选，并优先正文、无正文回退分类", async () => {
+    const f = await fixture();
+    try {
+      const pages = [
+        { type: "diary", date: "2026-11-28", category: "工作", file: { path: "p1.md", name: "p1", raw: "## 今日记录\n项目复盘正文" } },
+        { type: "diary", date: "2026-11-27", category: "工作/AI", file: { path: "p2.md", name: "p2", raw: "## 今日记录\n" } },
+        { type: "diary", date: "2026-11-27", category: "工作/AI", file: { path: "p2b.md", name: "p2b", raw: "---\ntype: diary\n---\n" } },
+        { type: "diary", date: "2026-11-26", category: "生活", file: { path: "p3.md", name: "p3", raw: "生活正文" } }
+      ];
+      const lookup = f.mock.vault.getAbstractFileByPath;
+      f.mock.vault.getAbstractFileByPath = path => pages.find(page => page.file.path === path)?.file || lookup(path);
+      f.mock.vault.cachedRead = async file => file.raw;
+      f.M.allPages = () => pages;
+      f.M.resolveImage = () => null;
+      f.M.date = () => ({ weekday: 6, toFormat: fmt => fmt === "dd" ? "28" : "2026-11-28" });
+
+      const view = await f.hub({ category: "工作" });
+      const links = [...view.host.querySelectorAll(".mj-index-link")].map(a => a.textContent);
+      assert(links.length === 3, "分类页未正确按父分类（含子分类）筛选");
+      assert(links[0] === "项目复盘正文", "有实际正文时未优先显示正文摘要");
+      assert(links[1] === "今日记录", "正文区仅含标题时未优先展示正文区内容");
+      assert(links[2] === "工作 / AI", "无正文时未回退显示分类路径");
+      assert(view.host.querySelector(".mj-index-foot")?.textContent === "共 3 篇日记", "分类页页脚篇数异常");
+    } finally { f.cleanup(); }
+  });
+  for (const viewName of ["home", "index", "hub"]) {
+    const labelMap = { home: "首页", index: "索引", hub: "分类页" };
+    await test(labelMap[viewName] + "空正文预览分类，有正文保留摘要", async () => {
       const f = await fixture();
       try {
         const samples = [
           { raw: "", category: "生活", expected: "生活" },
           { raw: "\n \t\n", category: "工作", expected: "工作" },
           { raw: '---\ntype: diary\ncategory: "工作/AI"\n---\n', category: "工作/AI", expected: "工作 / AI" },
-          { raw: '---\ntype: diary\n---\n<div class="mj-entry-meta">分类等元数据</div>\n```dataviewjs\ndv.view("ink notes/脚本/分类选择器");\n```\n# 日记\n-\n%% 注释 %%', category: "工作/AI", expected: "工作 / AI" },
+          { raw: '---\ntype: diary\n---\n<div class="mj-entry-meta">分类等元数据</div>\n```dataviewjs\ndv.view("ink notes/脚本/分类选择器");\n```\n-\n%% 注释 %%', category: "工作/AI", expected: "工作 / AI" },
+          { raw: '---\ntype: diary\n---\n<div class="mj-entry-meta">分类等元数据</div>\n```dataviewjs\ndv.view("ink notes/脚本/分类选择器");\n```\n## 今日记录\n', category: "工作/AI", expected: "今日记录" },
+          { raw: '## 今日记录\n### 静夜思\n床前明月光', category: "工作/AI", expected: "静夜思 床前明月光" },
           { raw: "![[图片.png]]", category: "生活", expected: "生活" },
           { raw: "", expected: "未分类" },
-          { raw: "", category: "未分类", expected: "未分类" },
           { raw: "这是正文，不应被分类替代。", category: "工作", expected: "这是正文，不应被分类替代。" },
           { raw: "文".repeat(40), category: "生活", expected: "文".repeat(29) + "…" }
         ];

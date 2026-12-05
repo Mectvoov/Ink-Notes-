@@ -5,7 +5,7 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  const VERSION = 6;
+  const VERSION = 10;
   if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
@@ -14,12 +14,13 @@
   const PICKER_VIEW = "ink notes/脚本/分类选择器";
   const HOME_VIEW = "ink notes/脚本/首页";
   const INDEX_VIEW = "ink notes/脚本/索引";
+  const HUB_VIEW = "ink notes/脚本/分类页";
   const HOLE = "未分类";
   const FENCE = String.fromCharCode(96).repeat(3);
   const NAME_MAX = 8;
   const SEP = "/";
   const LEVEL_MAX = 4;
-  const HUB_MARK = "<!-- moji-hub:v4 -->";
+  const HUB_MARK = "<!-- moji-hub:v5 -->";
   const HUB_START = "<!-- moji-generated:start -->";
   const HUB_END = "<!-- moji-generated:end -->";
   const FALLBACK_CATEGORIES = ["生活", "工作", "学习", "灵感", HOLE];
@@ -119,6 +120,244 @@
     return y + "\u5e74 " + m + "\u6708";
   }
 
+  function isoWeek(value) {
+    const stamp = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(stamp.getTime())) return "";
+    const utc = new Date(Date.UTC(stamp.getFullYear(), stamp.getMonth(), stamp.getDate()));
+    const dayNum = utc.getUTCDay() || 7;
+    utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+    const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7);
+    return utc.getUTCFullYear() + "-W" + pad2(weekNo);
+  }
+
+  function diaryTimestampParts(mtimeMs) {
+    const stamp = mtimeMs instanceof Date ? mtimeMs : new Date(mtimeMs);
+    if (Number.isNaN(stamp.getTime())) return null;
+    const yyyy = String(stamp.getFullYear());
+    const mm = pad2(stamp.getMonth() + 1);
+    const dd = pad2(stamp.getDate());
+    return {
+      date: yyyy + "-" + mm + "-" + dd,
+      slashDate: yyyy + "/" + mm + "/" + dd,
+      week: isoWeek(stamp),
+      weekday: weekdayLong(stamp),
+      time: pad2(stamp.getHours()) + ":" + pad2(stamp.getMinutes()) + ":" + pad2(stamp.getSeconds())
+    };
+  }
+
+  function applyDiaryTimestamp(raw, mtimeMs) {
+    const parts = diaryTimestampParts(mtimeMs);
+    if (!parts || typeof raw !== "string") return raw;
+
+    const fmMatch = raw.match(/^---(\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/);
+    if (!fmMatch) return raw;
+
+    const eol = fmMatch[1];
+    const fmBody = fmMatch[2];
+    if (!/^type:\s*["']?diary["']?\s*$/m.test(fmBody)) return raw;
+
+    const updates = [
+      ["date", parts.date],
+      ["week", parts.week],
+      ["weekday", parts.weekday],
+      ["time", '"' + parts.time + '"']
+    ];
+    const seen = new Set();
+    const nextLines = fmBody.split(/\r?\n/).map(line => {
+      for (const [key, val] of updates) {
+        if (new RegExp("^" + key + ":\\s*").test(line)) {
+          seen.add(key);
+          return key + ": " + val;
+        }
+      }
+      return line;
+    });
+    updates.forEach(([key, val]) => {
+      if (!seen.has(key)) nextLines.push(key + ": " + val);
+    });
+
+    const nextFm = "---" + eol + nextLines.join(eol) + fmMatch[3];
+    const rest = raw.slice(fmMatch[0].length);
+    const nextRest = rest.replace(
+      /(<div\s+class="mj-entry-meta">)([\s\S]*?)(<\/div>)/,
+      (full, open, inner, close) => open + inner
+        .replace(/(<span\s+class="mj-entry-date">)[^<]*(<\/span>)/, "$1" + parts.slashDate + "$2")
+        .replace(/(<span\s+class="mj-entry-time">)[^<]*(<\/span>)/, "$1" + parts.time + "$2")
+        .replace(/(<span\s+class="mj-entry-weekday">)[^<]*(<\/span>)/, "$1" + parts.weekday + "$2")
+        + close
+    );
+    return nextFm + nextRest;
+  }
+
+  /* ---------- 修改后自动同步日记日期与时间 ---------- */
+
+  const AUTO_TIME_ACTIVE_DELAY = 2500;
+  const AUTO_TIME_BACKGROUND_DELAY = 150;
+  const AUTO_TIME_IGNORE_TTL = 5000;
+  const autoTimeSuppress = new Map();
+  const autoTimeIgnored = new Map();
+  const autoTimeInFlight = new Set();
+  const autoTimeTimers = new Map();
+  const scheduleTimer = (fn, ms) => (typeof window.setTimeout === "function" ? window.setTimeout(fn, ms) : setTimeout(fn, ms));
+  const cancelTimer = id => (typeof window.clearTimeout === "function" ? window.clearTimeout(id) : clearTimeout(id));
+
+  function rememberIgnoredRaw(path, raw) {
+    if (!path || typeof raw !== "string") return;
+    autoTimeIgnored.set(path, { raw, expiresAt: Date.now() + AUTO_TIME_IGNORE_TTL });
+  }
+
+  function isIgnoredRaw(path, raw) {
+    const entry = autoTimeIgnored.get(path);
+    if (!entry) return false;
+    if (Date.now() > entry.expiresAt) {
+      autoTimeIgnored.delete(path);
+      return false;
+    }
+    return entry.raw === raw;
+  }
+
+  async function withAutoTimeSuppressed(file, task) {
+    const path = file && file.path;
+    if (!path) return task();
+    const hadPending = autoTimeTimers.has(path);
+    autoTimeSuppress.set(path, (autoTimeSuppress.get(path) || 0) + 1);
+    try {
+      return await task();
+    } finally {
+      if (!hadPending) {
+        try {
+          if (app && app.vault && typeof app.vault.read === "function") {
+            const current = app.vault.getAbstractFileByPath(path);
+            if (current) rememberIgnoredRaw(path, await app.vault.read(current));
+          }
+        } catch (err) {
+          /* 忽略快照读取失败 */
+        }
+      }
+      const next = (autoTimeSuppress.get(path) || 1) - 1;
+      if (next <= 0) autoTimeSuppress.delete(path);
+      else autoTimeSuppress.set(path, next);
+    }
+  }
+
+  function isDiaryFile(file) {
+    if (!file || file.extension !== "md" || typeof file.path !== "string") return false;
+    if (!file.path.startsWith(DIARY_ROOT + "/")) return false;
+    const front = app && app.metadataCache && typeof app.metadataCache.getFileCache === "function"
+      ? app.metadataCache.getFileCache(file)?.frontmatter
+      : null;
+    if (front && front.type !== undefined) return front.type === "diary";
+    return true;
+  }
+
+  function activeFilePath() {
+    try {
+      const file = app && app.workspace && typeof app.workspace.getActiveFile === "function"
+        ? app.workspace.getActiveFile()
+        : null;
+      return file ? file.path : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  async function syncDiaryTimestamp(file, options) {
+    if (!isDiaryFile(file)) return false;
+    const path = file.path;
+    if (autoTimeInFlight.has(path) || (autoTimeSuppress.get(path) || 0) > 0) return false;
+    const currentFile = app && app.vault ? app.vault.getAbstractFileByPath(path) : null;
+    if (!currentFile || currentFile.extension !== "md") return false;
+
+    const force = !!(options && options.force);
+    const stamp = options && options.mtime !== undefined
+      ? options.mtime
+      : (currentFile.stat && typeof currentFile.stat.mtime === "number" ? currentFile.stat.mtime : Date.now());
+
+    autoTimeInFlight.add(path);
+    try {
+      const before = await app.vault.read(currentFile);
+      if (!force && isIgnoredRaw(path, before)) return false;
+      const preview = applyDiaryTimestamp(before, stamp);
+      if (preview === before) return false;
+
+      let written = before;
+      let changed = false;
+      if (typeof app.vault.process === "function") {
+        await app.vault.process(currentFile, raw => {
+          if (!force && isIgnoredRaw(path, raw)) return raw;
+          const next = applyDiaryTimestamp(raw, stamp);
+          if (next === raw) return raw;
+          written = next;
+          changed = true;
+          return next;
+        });
+      } else {
+        written = preview;
+        changed = true;
+        await app.vault.modify(currentFile, preview);
+      }
+
+      if (changed) {
+        rememberIgnoredRaw(path, written);
+        excerptCache.delete(path);
+        if (activeFilePath() !== path) refresh();
+      }
+      return changed;
+    } catch (error) {
+      console.warn("墨记：同步日记修改时间失败", error);
+      return false;
+    } finally {
+      autoTimeInFlight.delete(path);
+    }
+  }
+
+  function scheduleDiaryTimestamp(file) {
+    if (!isDiaryFile(file)) return;
+    const path = file.path;
+    if (autoTimeInFlight.has(path) || (autoTimeSuppress.get(path) || 0) > 0) return;
+
+    const prev = autoTimeTimers.get(path);
+    if (prev) cancelTimer(prev.id);
+
+    const delay = activeFilePath() === path ? AUTO_TIME_ACTIVE_DELAY : AUTO_TIME_BACKGROUND_DELAY;
+    const id = scheduleTimer(() => {
+      autoTimeTimers.delete(path);
+      syncDiaryTimestamp(file);
+    }, delay);
+    autoTimeTimers.set(path, { id, file });
+  }
+
+  function flushPendingTimestamps() {
+    const active = activeFilePath();
+    Array.from(autoTimeTimers.entries()).forEach(([path, entry]) => {
+      if (path === active) return;
+      cancelTimer(entry.id);
+      autoTimeTimers.delete(path);
+      syncDiaryTimestamp(entry.file);
+    });
+  }
+
+  function setupAutoTimestampWatcher() {
+    if (typeof window.__MOJI_MTIME_CLEANUP__ === "function") {
+      try { window.__MOJI_MTIME_CLEANUP__(); } catch (err) { /* 忽略旧监听清理异常 */ }
+      window.__MOJI_MTIME_CLEANUP__ = null;
+    }
+    if (!app || !app.vault || typeof app.vault.on !== "function") return;
+
+    const vaultRef = app.vault.on("modify", file => scheduleDiaryTimestamp(file));
+    const leafRef = app.workspace && typeof app.workspace.on === "function"
+      ? app.workspace.on("active-leaf-change", () => flushPendingTimestamps())
+      : null;
+
+    window.__MOJI_MTIME_CLEANUP__ = () => {
+      if (vaultRef && typeof app.vault.offref === "function") app.vault.offref(vaultRef);
+      if (leafRef && app.workspace && typeof app.workspace.offref === "function") app.workspace.offref(leafRef);
+      Array.from(autoTimeTimers.values()).forEach(entry => cancelTimer(entry.id));
+      autoTimeTimers.clear();
+    };
+  }
+
   /* ---------- 文本 ---------- */
 
   function display(value, fallback) {
@@ -130,20 +369,26 @@
 
   function excerpt(raw, limit) {
     const max = limit || 30;
-    const text = String(raw || "")
+    const body = String(raw || "")
       .replace(FENCE_BLOCK, " ")
       .replace(/^---[\s\S]*?---\s*/, "")
       .replace(/<div class="mj-entry-meta">[\s\S]*?<\/div>/g, "")
       .replace(/%%[\s\S]*?%%/g, "")
       .replace(/!\[\[[^\]]+\]\]/g, "")
       .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
-      .replace(/^#{1,6}\s+.*$/gm, "")
       .replace(/^>\s*\[![^\]]+\]\s*$/gm, "")
       .replace(/^>\s?/gm, "")
       .replace(/^-\s*$/gm, "")
-      .replace(/^[-*_]{3,}\s*$/gm, "")
+      .replace(/^[-*_]{3,}\s*$/gm, "");
+
+    const clean = source => source
+      .replace(/^#{1,6}\s+/gm, "")
       .replace(/\s+/g, " ")
       .trim();
+
+    /* 正文区包含实际内容或自定义标题时优先展示，仅剩默认「今日记录」时也优先展示正文区文本 */
+    const withoutDefaultHeading = clean(body.replace(/^#{1,6}\s+今日记录\s*$/gm, ""));
+    const text = withoutDefaultHeading || clean(body);
     return text.length > max ? text.slice(0, max - 1) + "\u2026" : text;
   }
 
@@ -432,11 +677,8 @@
       '<div class="mj-index-heading"><span class="mj-hub-crumb">'
         + crumbs.join(' <span class="mj-hub-sep">/</span> ') + "</span></div>",
       "",
-      FENCE + "dataview",
-      'TABLE WITHOUT ID file.link AS "\u7b14\u8bb0", dateformat(date, "yyyy/MM/dd") AS "\u65e5\u671f", time AS "\u65f6\u95f4", category AS "\u5206\u7c7b"',
-      'FROM "' + DIARY_ROOT + '"',
-      'WHERE type = "diary" AND (category = "' + name + '" OR startswith(category, "' + name + '/"))',
-      "SORT date DESC, time DESC",
+      FENCE + "dataviewjs",
+      'dv.view("' + HUB_VIEW + '", { category: ' + JSON.stringify(name) + " });",
       FENCE,
       "",
       HUB_END,
@@ -552,19 +794,19 @@
       },
       async fields(file, keys, update) {
         let previous;
-        await app.fileManager.processFrontMatter(file, data => {
+        await withAutoTimeSuppressed(file, () => app.fileManager.processFrontMatter(file, data => {
           previous = keys.map(key => ({
             key, present: Object.prototype.hasOwnProperty.call(data, key),
             value: data[key] === undefined ? undefined : JSON.parse(JSON.stringify(data[key]))
           }));
           update(data);
-        });
-        undo.push(() => app.fileManager.processFrontMatter(file, data => {
+        }));
+        undo.push(() => withAutoTimeSuppressed(file, () => app.fileManager.processFrontMatter(file, data => {
           previous.forEach(item => {
             if (item.present) data[item.key] = item.value;
             else delete data[item.key];
           });
-        }));
+        })));
         return previous;
       }
     };
@@ -1304,7 +1546,6 @@
       'dv.view("' + PICKER_VIEW + '")',
       FENCE,
       "",
-      "## \u4eca\u65e5\u8bb0\u5f55",
       ""
     ].join("\n");
   }
@@ -1338,6 +1579,7 @@
     PICKER_VIEW,
     HOME_VIEW,
     INDEX_VIEW,
+    HUB_VIEW,
     HOLE,
     FENCE,
     NAME_MAX,
@@ -1356,6 +1598,11 @@
     weekdayLong,
     weekdayShort,
     chineseMonth,
+    isoWeek,
+    diaryTimestampParts,
+    applyDiaryTimestamp,
+    syncDiaryTimestamp,
+    flushPendingTimestamps,
     display,
     excerpt,
     cachedExcerpt,
@@ -1407,5 +1654,6 @@
     createDiary
   };
 
+  setupAutoTimestampWatcher();
   window[KEY] = api;
 })();

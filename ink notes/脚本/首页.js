@@ -3,7 +3,7 @@
  * 全部共用逻辑来自 ink notes/脚本/moji-core.js。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 6) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -59,11 +59,6 @@
   const monthPrefix = todayDate.toFormat("yyyy-MM");
 
   const dateSet = new Set(pages.map(M.pageDate));
-  const pageSet = new Map();
-  pages.forEach(page => {
-    const key = M.pageDate(page);
-    if (!pageSet.has(key)) pageSet.set(key, page);
-  });
 
   let streak = 0;
   let cursor = todayDate;
@@ -107,15 +102,6 @@
   todayActions.appendChild(createButton);
   todayActions.appendChild(resetIndexLink(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u5168\u90e8\u65e5\u8bb0", "mj-action")));
   todayActions.appendChild(resetIndexLink(M.link("ink notes/日记索引", "批量整理", "mj-action")));
-
-  const todayNote = pageSet.get(today);
-  if (todayNote) {
-    const meta = make("div", "mj-today-meta");
-    meta.appendChild(make("span", "mj-chip", M.categoryLabel(todayNote.category) || M.HOLE));
-    meta.appendChild(make("span", "mj-chip", M.display(todayNote.mood, "\u5fc3\u60c5\u672a\u8bb0\u5f55")));
-    if (todayNote.weather) meta.appendChild(make("span", "mj-chip", M.display(todayNote.weather)));
-    todayCopy.appendChild(meta);
-  }
 
   todayPanel.appendChild(todayCopy);
   todayPanel.appendChild(todayActions);

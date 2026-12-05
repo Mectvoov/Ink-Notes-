@@ -4,7 +4,7 @@
  * 顶部逐级浏览分类，支持路径返回与全局分类搜索。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 6) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {

@@ -46,6 +46,21 @@ async function fixture(names, flags = {}) {
       throw Error('模拟分类页写入失败');
     }
   };
+  const vaultListeners = new Map();
+  const wsListeners = new Map();
+  let activeFile = null;
+  let processCount = 0;
+  const emit = (map, name, ...args) => {
+    for (const fn of (map.get(name) || [])) fn(...args);
+  };
+  const register = (map, name, fn) => {
+    if (!map.has(name)) map.set(name, new Set());
+    map.get(name).add(fn);
+    return { map, name, fn };
+  };
+  const unregister = ref => {
+    if (ref && ref.map) ref.map.get(ref.name)?.delete(ref.fn);
+  };
   const mock = {
     loadLocalStorage: key => storage.get(key),
     saveLocalStorage: (key, value) => { storage.set(key, structuredClone(value)); },
@@ -61,12 +76,18 @@ async function fixture(names, flags = {}) {
         maybeFailModify(f);
         f.content = content;
         f.fm = frontmatter(content);
+        if (flags.emitModify) emit(vaultListeners, 'modify', f);
       },
       process: async (f, fn) => {
         maybeFailModify(f);
-        f.content = fn(f.content);
-        f.fm = frontmatter(f.content);
+        processCount += 1;
+        const next = fn(f.content);
+        f.content = next;
+        f.fm = frontmatter(next);
+        if (flags.emitModify) emit(vaultListeners, 'modify', f);
       },
+      on: (name, fn) => register(vaultListeners, name, fn),
+      offref: unregister,
       createFolder: async p => {
         const folder = { path: p, children: [] };
         files.set(p, folder);
@@ -86,6 +107,7 @@ async function fixture(names, flags = {}) {
         const body = f.content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
         f.content = '---\n' + Object.entries(fm).map(([k, v]) => k + ': ' + JSON.stringify(v)).join('\n') + '\n---\n' + body;
         f.fm = fm;
+        if (flags.emitModify) emit(vaultListeners, 'modify', f);
       },
       renameFile: async (f, p) => {
         if (flags.failSecondRename && ++renames === 2) throw Error('模拟改名失败');
@@ -105,14 +127,25 @@ async function fixture(names, flags = {}) {
     },
     metadataCache: { getFileCache: f => ({ frontmatter: f.fm }) },
     commands: { executeCommandById: id => { commands.push(id); return id === 'dataview:dataview-force-refresh-views'; } },
-    workspace: {}
+    workspace: {
+      on: (name, fn) => register(wsListeners, name, fn),
+      offref: unregister,
+      getActiveFile: () => activeFile
+    }
   };
   const win = { confirm: () => true };
   const dv = { pages: () => ({ where: () => ({ array: () => [] }) }) };
   await new Function('app', 'dv', 'window', 'document', source.replace('(async () => {', 'return (async () => {'))(mock, dv, win, {});
   const M = win.__MOJI_CORE__;
   for (const name of names) put(ROOT + name + '.md', M.hubText(name));
-  return { M, files, put, config, commands, trashed, storage };
+  return {
+    M, files, put, config, commands, trashed, storage, win,
+    emitModify: f => emit(vaultListeners, 'modify', f),
+    emitLeafChange: f => { activeFile = f; emit(wsListeners, 'active-leaf-change'); },
+    setActiveFile: f => { activeFile = f; },
+    getProcessCount: () => processCount,
+    cleanup: () => { if (typeof win.__MOJI_MTIME_CLEANUP__ === 'function') win.__MOJI_MTIME_CLEANUP__(); }
+  };
 }
 
 test('改名保留分类页的用户正文和额外属性', async () => {
@@ -126,7 +159,7 @@ test('改名保留分类页的用户正文和额外属性', async () => {
   assert.match(moved.content, /需要保留的正文/);
   assert.equal(moved.fm.备注, '自定义属性');
   assert.equal(moved.fm.category, '事务');
-  assert.match(moved.content, /category = "事务"/);
+  assert.match(moved.content, /dv\.view\("ink notes\/脚本\/分类页", \{ category: "事务" \}\)/);
 });
 
 test('旧版 v3 分类页安全升级并保留前后正文', async () => {
@@ -328,4 +361,138 @@ test('批量归类预检缺失笔记，不先写入其余日记', async () => {
   await assert.rejects(() => f.M.batchSetCategory([a, { path: 'missing.md' }], '工作'));
   assert.equal(a.fm.category, '生活');
   assert.equal(f.M.categoryUndoInfo().available, false);
+  f.cleanup();
+});
+
+test('applyDiaryTimestamp 同步更新日期、周、星期、时间及头部块并保留正文与非日记文件', async () => {
+  const f = await fixture(['生活', '未分类']);
+  try {
+    assert.equal(f.M.isoWeek(new Date(2026, 10, 28, 10, 18, 43)), '2026-W48');
+    assert.equal(f.M.isoWeek(new Date(2025, 11, 29, 8, 0, 0)), '2026-W01');
+    assert.equal(f.M.isoWeek(new Date(2021, 0, 1, 8, 0, 0)), '2020-W53');
+
+    const raw = [
+      '---',
+      'type: diary',
+      'date: 2026-11-28',
+      'week: 2026-W48',
+      'weekday: 星期六',
+      'time: "10:18:43"',
+      'category: 生活',
+      'mood: 平静',
+      '---',
+      '',
+      '<div class="mj-entry-meta">',
+      '  <span class="mj-entry-date">2026/11/28</span>',
+      '  <span class="mj-entry-time">10:18:43</span>',
+      '  <span class="mj-entry-weekday">星期六</span>',
+      '</div>',
+      '',
+      '正文内容',
+      '```html',
+      '<div class="mj-entry-meta"><span class="mj-entry-date">示例不变</span></div>',
+      '```'
+    ].join('\n');
+
+    const updated = f.M.applyDiaryTimestamp(raw, new Date(2026, 11, 5, 15, 6, 7).getTime());
+    assert.match(updated, /^date: 2026-12-05$/m);
+    assert.match(updated, /^week: 2026-W49$/m);
+    assert.match(updated, /^weekday: 星期六$/m);
+    assert.match(updated, /^time: "15:06:07"$/m);
+    assert.match(updated, /^category: 生活$/m);
+    assert.match(updated, /^mood: 平静$/m);
+    assert.ok(updated.includes('<span class="mj-entry-date">2026/12/05</span>'));
+    assert.ok(updated.includes('<span class="mj-entry-time">15:06:07</span>'));
+    assert.ok(updated.includes('<span class="mj-entry-date">示例不变</span>'));
+    assert.equal(f.M.applyDiaryTimestamp(updated, new Date(2026, 11, 5, 15, 6, 7).getTime()), updated);
+
+    const nonDiary = '---\ntype: category\ndate: 2026-11-28\n---\n内容';
+    assert.equal(f.M.applyDiaryTimestamp(nonDiary, new Date(2026, 11, 5, 15, 6, 7).getTime()), nonDiary);
+  } finally { f.cleanup(); }
+});
+
+test('日记编辑后按修改时间自动同步，切页立即刷新且自身写入不死循环', async () => {
+  const f = await fixture(['生活', '未分类'], { emitModify: true });
+  try {
+    const path = 'ink notes/日记/2026/11/2026-11-28-101843.md';
+    const diary = f.put(path, [
+      '---',
+      'type: diary',
+      'date: 2026-11-28',
+      'week: 2026-W48',
+      'weekday: 星期六',
+      'time: "10:18:43"',
+      'category: 生活',
+      '---',
+      '',
+      '<div class="mj-entry-meta">',
+      '  <span class="mj-entry-date">2026/11/28</span>',
+      '  <span class="mj-entry-time">10:18:43</span>',
+      '  <span class="mj-entry-weekday">星期六</span>',
+      '</div>',
+      '',
+      '原正文'
+    ].join('\n'));
+    const editStamp = new Date(2026, 11, 5, 16, 20, 30).getTime();
+    diary.stat = { mtime: editStamp };
+    f.setActiveFile(diary);
+    diary.content += '\n新增一行';
+    f.emitModify(diary);
+    // 切换离开当前日记页，待同步防抖立即刷盘
+    f.emitLeafChange({ path: 'ink notes/日记索引.md' });
+    await new Promise(resolve => setTimeout(resolve, 250));
+
+    assert.equal(diary.fm.date, '2026-12-05');
+    assert.equal(diary.fm.week, '2026-W49');
+    assert.equal(diary.fm.time, '16:20:30');
+    assert.ok(diary.content.includes('<span class="mj-entry-time">16:20:30</span>'));
+    assert.equal(f.getProcessCount(), 1, '自身写入触发了重复同步或死循环');
+  } finally { f.cleanup(); }
+});
+
+test('仅修改分类、批量归类与撤销不改日记时间，随后编辑正文仍正常更新时间', async () => {
+  const f = await fixture(['工作', '生活', '未分类'], { emitModify: true });
+  try {
+    const path = 'ink notes/日记/2026/11/2026-11-28-101843.md';
+    const diary = f.put(path, [
+      '---',
+      'type: diary',
+      'date: 2026-11-28',
+      'week: 2026-W48',
+      'weekday: 星期六',
+      'time: "10:18:43"',
+      'category: "生活"',
+      '---',
+      '',
+      '<div class="mj-entry-meta">',
+      '  <span class="mj-entry-date">2026/11/28</span>',
+      '  <span class="mj-entry-time">10:18:43</span>',
+      '  <span class="mj-entry-weekday">星期六</span>',
+      '</div>',
+      '',
+      '原正文'
+    ].join('\n'));
+    diary.stat = { mtime: new Date(2026, 11, 5, 17, 0, 0).getTime() };
+
+    await f.M.setCategory(diary, '工作');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(diary.fm.category, '工作');
+    assert.equal(diary.fm.date, '2026-11-28', '仅改分类误改了日期');
+    assert.equal(diary.fm.time, '10:18:43', '仅改分类误改了时间');
+
+    await f.M.undoLastCategoryChange();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(diary.fm.category, '生活');
+    assert.equal(diary.fm.date, '2026-11-28', '撤销归类误改了日期');
+    assert.equal(diary.fm.time, '10:18:43', '撤销归类误改了时间');
+
+    // 紧接着真正编辑正文，应正常按修改时间同步
+    diary.stat = { mtime: new Date(2026, 11, 5, 17, 1, 2).getTime() };
+    diary.content += '\n真正编辑了正文';
+    f.emitModify(diary);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(diary.fm.date, '2026-12-05', '改分类后真正编辑正文未能更新日期');
+    assert.equal(diary.fm.time, '17:01:02', '改分类后真正编辑正文未能更新时间');
+    assert.ok(diary.content.includes('<span class="mj-entry-time">17:01:02</span>'));
+  } finally { f.cleanup(); }
 });
