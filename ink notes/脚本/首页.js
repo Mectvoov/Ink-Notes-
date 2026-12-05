@@ -20,6 +20,39 @@
   const container = dv.container;
   container.classList.add("mj-dashboard");
 
+  const viewStore = window.__MOJI_VIEW_STATE__ || (window.__MOJI_VIEW_STATE__ = { index: {}, home: {} });
+  if (!viewStore.home) viewStore.home = {};
+  if (!viewStore.index) viewStore.index = {};
+
+  function resolveLeafKey() {
+    try {
+      const ws = app && app.workspace;
+      const leaves = ws && typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") : [];
+      const byDom = leaves.find(leaf => leaf && leaf.containerEl && typeof leaf.containerEl.contains === "function" && leaf.containerEl.contains(container));
+      if (byDom && byDom.id) return byDom.id;
+      const currentPath = dv && typeof dv.current === "function" ? dv.current()?.file?.path : "";
+      if (currentPath) {
+        const byPath = leaves.filter(leaf => leaf && leaf.view && leaf.view.file && leaf.view.file.path === currentPath);
+        if (byPath.length === 1 && byPath[0].id) return byPath[0].id;
+      }
+      const active = ws && (ws.mostRecentLeaf || ws.activeLeaf);
+      if (active && active.id && (!currentPath || !active.view || !active.view.file || active.view.file.path === currentPath)) {
+        return active.id;
+      }
+    } catch (err) {
+      /* 隔离测试环境无 workspace 时回退默认槽位 */
+    }
+    return "default";
+  }
+
+  function resetIndexLink(linkNode) {
+    linkNode.addEventListener("click", event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      delete viewStore.index[resolveLeafKey()];
+    });
+    return linkNode;
+  }
+
   const pages = M.allPages();
   const todayDate = M.date("today");
   const today = M.isoDate(todayDate);
@@ -72,8 +105,8 @@
     }
   });
   todayActions.appendChild(createButton);
-  todayActions.appendChild(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u5168\u90e8\u65e5\u8bb0", "mj-action"));
-  todayActions.appendChild(M.link("ink notes/日记索引", "批量整理", "mj-action"));
+  todayActions.appendChild(resetIndexLink(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u5168\u90e8\u65e5\u8bb0", "mj-action")));
+  todayActions.appendChild(resetIndexLink(M.link("ink notes/日记索引", "批量整理", "mj-action")));
 
   const todayNote = pageSet.get(today);
   if (todayNote) {
@@ -168,7 +201,7 @@
 
     if (pages.length > 10) {
       const more = make("div", "mj-section-foot");
-      more.appendChild(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u67e5\u770b\u5168\u90e8 " + pages.length + " \u7bc7", "mj-action"));
+      more.appendChild(resetIndexLink(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u67e5\u770b\u5168\u90e8 " + pages.length + " \u7bc7", "mj-action")));
       index.appendChild(more);
     }
   } else {
@@ -195,11 +228,34 @@
     renderCategoryManager();
   });
   categorySection.appendChild(categorySearch);
-  let browse = "";             /* \u5f53\u524d\u6240\u5728\u5c42\u7ea7\uff0c\u7a7a\u4e32\u8868\u793a\u9876\u5c42 */
+  let homeStateKey = resolveLeafKey();
+  function saveHomeState() {
+    const liveKey = resolveLeafKey();
+    if (liveKey !== "default") homeStateKey = liveKey;
+    if (!browse) delete viewStore.home[homeStateKey];
+    else viewStore.home[homeStateKey] = { browse };
+  }
+  function resolveSavedBrowse(name) {
+    const map = M.categoryNodeMap(pages);
+    let current = M.canonicalName(name);
+    while (current) {
+      if (map.has(current)) return current;
+      current = M.parentOf(current);
+    }
+    return "";
+  }
+
+  let browse = resolveSavedBrowse(viewStore.home[homeStateKey] && viewStore.home[homeStateKey].browse); /* \u5f53\u524d\u6240\u5728\u5c42\u7ea7\uff0c\u7a7a\u4e32\u8868\u793a\u9876\u5c42 */
   let editingCategory = null;  /* \u6b63\u5728\u6539\u540d\u7684\u5206\u7c7b\u5b8c\u6574\u8def\u5f84 */
   let focusNew = false;        /* \u6e32\u67d3\u540e\u628a\u5149\u6807\u653e\u5230\u65b0\u5efa\u8f93\u5165\u6846 */
   let categoryError = "";
   let categoryBusy = false;
+  saveHomeState();
+  categoryManager.addEventListener("click", event => {
+    if (event.target && typeof event.target.closest === "function" && event.target.closest("a.internal-link")) {
+      saveHomeState();
+    }
+  });
 
   async function runCategoryAction(task, onSuccess) {
     if (categoryBusy) return;
@@ -242,6 +298,7 @@
     editingCategory = (options && options.edit) || null;
     focusNew = !!(options && options.focusNew);
     categoryError = "";
+    saveHomeState();
     renderCategoryManager();
   }
 

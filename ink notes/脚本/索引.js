@@ -184,6 +184,31 @@
   container.appendChild(listRegion);
   container.appendChild(footRegion);
 
+  const viewStore = window.__MOJI_VIEW_STATE__ || (window.__MOJI_VIEW_STATE__ = { index: {}, home: {} });
+  if (!viewStore.index) viewStore.index = {};
+
+  function resolveLeafKey() {
+    try {
+      const ws = app && app.workspace;
+      const leaves = ws && typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") : [];
+      const byDom = leaves.find(leaf => leaf && leaf.containerEl && typeof leaf.containerEl.contains === "function" && leaf.containerEl.contains(container));
+      if (byDom && byDom.id) return byDom.id;
+      const currentPath = dv && typeof dv.current === "function" ? dv.current()?.file?.path : "";
+      if (currentPath) {
+        const byPath = leaves.filter(leaf => leaf && leaf.view && leaf.view.file && leaf.view.file.path === currentPath);
+        if (byPath.length === 1 && byPath[0].id) return byPath[0].id;
+      }
+      const active = ws && (ws.mostRecentLeaf || ws.activeLeaf);
+      if (active && active.id && (!currentPath || !active.view || !active.view.file || active.view.file.path === currentPath)) {
+        return active.id;
+      }
+    } catch (err) {
+      /* 隔离测试环境无 workspace 时回退默认槽位 */
+    }
+    return "default";
+  }
+
+  let stateKey = resolveLeafKey();
   let activeCategory = null;
   let ownOnly = false;
   let shown = 0;
@@ -194,6 +219,29 @@
   let targetCategory = "";
   let preview = null;
   const selected = new Set();
+
+  function saveViewState() {
+    const liveKey = resolveLeafKey();
+    if (liveKey !== "default") stateKey = liveKey;
+    if (!activeCategory && shown <= BATCH) {
+      delete viewStore.index[stateKey];
+      return;
+    }
+    viewStore.index[stateKey] = {
+      category: activeCategory,
+      ownOnly,
+      shown: Math.max(BATCH, shown)
+    };
+  }
+
+  function resolveSavedCategory(name) {
+    let current = M.canonicalName(name);
+    while (current) {
+      if (categoryMap.has(current)) return current;
+      current = M.parentOf(current);
+    }
+    return null;
+  }
 
   /* 每个下拉框只列当前父级的直属子类；选中父级本身即为有效目标。 */
   function renderTargetPicker(path, focusDepth) {
@@ -396,7 +444,10 @@
     if (!moreButton) {
       moreButton = make("button", "mj-load-more", "");
       moreButton.type = "button";
-      moreButton.addEventListener("click", () => flush(BATCH));
+      moreButton.addEventListener("click", () => {
+        flush(BATCH);
+        saveViewState();
+      });
     } else if (moreButton.parentNode) {
       moreButton.remove();
     }
@@ -427,7 +478,7 @@
       : "共 " + entries.length + " 篇日记";
   }
 
-  function renderList() {
+  function renderList(limit) {
     listRegion.replaceChildren();
     shown = 0;
     lastMonth = "";
@@ -440,12 +491,14 @@
         : "\u8fd9\u4e2a\u5206\u7c7b\u8fd8\u6ca1\u6709\u65e5\u8bb0"));
       return;
     }
-    flush(BATCH);
+    flush(limit || BATCH);
   }
 
   function setOwnOnly(next) {
     if (bulkBusy || ownOnly === next) return;
     ownOnly = next;
+    shown = 0;
+    saveViewState();
     paintChips();
     renderList();
     clearPreview();
@@ -570,15 +623,35 @@
     if (bulkBusy) return;
     activeCategory = name;
     ownOnly = false;
+    shown = 0;
     categorySearch.value = "";
+    saveViewState();
     paintChips();
     renderList();
     clearPreview();
     updateBulk();
   }
 
+  container.addEventListener("click", event => {
+    if (event.target && typeof event.target.closest === "function" && event.target.closest("a.internal-link")) {
+      saveViewState();
+    }
+  });
+
+  const savedView = viewStore.index[stateKey];
+  if (savedView && typeof savedView === "object") {
+    const savedCategory = M.canonicalName(savedView.category);
+    activeCategory = resolveSavedCategory(savedCategory);
+    const activeNode = activeCategory ? categoryMap.get(activeCategory) : null;
+    ownOnly = !!(savedView.ownOnly && activeCategory && activeCategory === savedCategory && activeNode && activeNode.children.length);
+  }
+  const initialBatch = savedView && Number.isFinite(savedView.shown) && savedView.shown > BATCH
+    ? savedView.shown
+    : BATCH;
+
   renderTargetPicker("");
   paintChips();
-  renderList();
+  renderList(initialBatch);
   updateBulk();
+  saveViewState();
 })();

@@ -383,6 +383,119 @@
       assert(search.value === "" && host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "AI", "清除搜索丢失当前位置");
     } finally { f.cleanup(); }
   });
+  await test("索引进入子分类后重新渲染/返回保持子分类、范围与分页", async () => {
+    const { f } = await indexFixture();
+    try {
+      const pages = [
+        ...Array.from({ length: 3 }, (_, i) => ({
+          type: "diary", date: "2026-11-28", category: "工作",
+          file: { path: "test-" + i + ".md", name: "工作本级" + i }
+        })),
+        ...Array.from({ length: 45 }, (_, i) => ({
+          type: "diary", date: "2026-11-28", category: "工作/AI",
+          file: { path: "test-" + (i + 3) + ".md", name: "工作子级" + i }
+        }))
+      ];
+      f.M.allPages = () => pages;
+      const first = await f.index();
+      first.host.querySelector('.mj-filter-chip[data-category="工作"]').click();
+      first.host.querySelector('.mj-filter-chip[data-category="工作/AI"]').click();
+      first.host.querySelector(".mj-load-more").click();
+      assert(first.host.querySelectorAll(".mj-index-entry").length === 45, "未能展开子分类分页");
+      first.unload();
+
+      const returned = await f.index();
+      assert(returned.host.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "AI", "返回后未保持在子分类");
+      assert(returned.host.querySelector('.mj-filter-chip[data-category="工作/AI"]')?.classList.contains("is-active"), "返回后子分类未保持激活态");
+      assert(returned.host.querySelectorAll(".mj-index-entry").length === 45, "返回后未保持子分类筛选与分页");
+
+      returned.host.querySelector(".mj-filter-back").click();
+      returned.host.querySelector('.mj-filter-scope-btn[data-scope="own"]').click();
+      returned.unload();
+
+      const ownReturned = await f.index();
+      assert(ownReturned.host.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "工作", "返回后未保持在父分类");
+      assert(ownReturned.host.querySelector('.mj-filter-scope-btn[data-scope="own"]')?.classList.contains("is-active"), "返回后未保持仅本级状态");
+      assert(ownReturned.host.querySelectorAll(".mj-index-entry").length === 3, "返回后仅本级列表数量异常");
+
+      ownReturned.host.querySelector('.mj-filter-chip[data-category="工作/AI"]').click();
+      ownReturned.unload();
+      f.mock.metadataCache.getFileCache = file => ({ frontmatter: file.path === "ink notes/分类配置.md" ? { categories: ["生活", "工作", "未分类"] } : { type: "diary", category: "工作" } });
+      f.M.allPages = () => pages.slice(0, 3);
+      const fallback = await f.index();
+      assert(fallback.host.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "工作", "子分类被删除后未回退到父分类");
+    } finally { f.cleanup(); }
+  });
+  await test("首页分类管理返回保持子分类，点全部日记重置索引筛选", async () => {
+    const { f } = await indexFixture();
+    try {
+      const makeDay = n => ({
+        weekday: 6,
+        toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : fmt === "dd" ? String(n) : "2026-11-" + String(n).padStart(2, "0"),
+        minus: ({ days = 1 } = {}) => makeDay(n - days)
+      });
+      f.M.date = () => makeDay(28); f.M.isoDate = () => "2026-11-28";
+
+      const home1 = await f.home();
+      home1.host.querySelector(".mj-category-enter").click();
+      assert(home1.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页未能进入子分类管理");
+      home1.unload();
+
+      const home2 = await f.home();
+      assert(home2.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页返回后未保持当前分类层级");
+
+      const idx1 = await f.index();
+      idx1.host.querySelector('.mj-filter-chip[data-category="工作"]').click();
+      idx1.host.querySelector('.mj-filter-chip[data-category="工作/AI"]').click();
+      idx1.unload();
+
+      const allLink = [...home2.host.querySelectorAll("a.mj-action")].find(a => a.textContent === "全部日记");
+      assert(allLink, "首页缺少全部日记入口");
+      allLink.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+
+      const idx2 = await f.index();
+      assert(idx2.host.querySelector(".mj-filter-nav").hidden, "从首页点全部日记后未重置索引筛选");
+    } finally { f.cleanup(); }
+  });
+  await test("多标签页各自隔离保存子分类状态，不互相覆盖", async () => {
+    const { f } = await indexFixture();
+    try {
+      const leafA = { id: "leaf-a", containerEl: f.doc.createElement("div"), view: { file: { path: "ink notes/日记索引.md" } } };
+      const leafB = { id: "leaf-b", containerEl: f.doc.createElement("div"), view: { file: { path: "ink notes/日记索引.md" } } };
+      const leafDiary = { id: "leaf-diary", containerEl: f.doc.createElement("div"), view: { file: { path: "test-0.md" } } };
+      f.doc.body.append(leafA.containerEl, leafB.containerEl, leafDiary.containerEl);
+      f.mock.workspace = {
+        getLeavesOfType: () => [leafA, leafB, leafDiary],
+        mostRecentLeaf: leafDiary,
+        activeLeaf: leafDiary
+      };
+      const renderInLeaf = async leaf => {
+        const host = f.doc.createElement("div");
+        leaf.containerEl.appendChild(host);
+        const dv = {
+          container: host,
+          current: () => ({ file: { path: "ink notes/日记索引.md" } }),
+          el: tag => { const el = f.doc.createElement(tag); host.appendChild(el); return el; }
+        };
+        await new Function("dv", "app", "window", "document", "console", indexSource.replace("(async () => {", "return (async () => {"))(
+          dv, f.mock, f.win, f.doc, { error: () => {} }
+        );
+        return host;
+      };
+      const hostA1 = await renderInLeaf(leafA);
+      hostA1.querySelector('.mj-filter-chip[data-category="工作"]').click();
+      hostA1.querySelector('.mj-filter-chip[data-category="工作/AI"]').click();
+      const hostB1 = await renderInLeaf(leafB);
+      hostB1.querySelector('.mj-filter-chip[data-category="生活"]').click();
+      hostA1.remove(); hostB1.remove();
+
+      const hostA2 = await renderInLeaf(leafA);
+      const hostB2 = await renderInLeaf(leafB);
+      assert(hostA2.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "AI", "标签页 A 状态丢失或被覆盖");
+      assert(hostB2.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "生活", "标签页 B 状态丢失或被覆盖");
+      assert(!f.win.__MOJI_VIEW_STATE__.index["leaf-diary"], "误写入了无关活动标签页的状态槽");
+    } finally { f.cleanup(); }
+  });
   for (const viewName of ["home", "index"]) {
     await test((viewName === "home" ? "首页" : "索引") + "空正文预览分类，有正文保留摘要", async () => {
       const f = await fixture();
