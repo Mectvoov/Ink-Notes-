@@ -24,6 +24,7 @@
   const pages = M.allPages();
   const categoryList = M.categories(pages);
   const categoryNodes = M.flattenTree(M.categoryTree(pages));
+  const categoryMap = new Map(categoryNodes.map(node => [node.name, node]));
   const BATCH = 40;
   const ALL = "\u5168\u90e8";
 
@@ -112,39 +113,43 @@
   /* ---------- 分类查看条 ---------- */
 
   const filterBar = make("div", "mj-index-filter");
+  const filterTop = make("div", "mj-filter-top");
   const filterHead = make("div", "mj-filter-head");
   filterHead.appendChild(make("span", "mj-filter-label", "\u5206\u7c7b\u67e5\u770b"));
-  filterHead.appendChild(make("span", "mj-filter-hint", "逐级进入分类，点击路径返回上级"));
-  filterBar.appendChild(filterHead);
+  const filterStatus = make("span", "mj-filter-status");
+  filterStatus.setAttribute("role", "status");
+  filterHead.appendChild(filterStatus);
 
   const searchRow = make("div", "mj-filter-search-row");
   const categorySearch = make("input", "mj-filter-search");
   categorySearch.type = "search";
-  categorySearch.placeholder = "搜索分类名称或完整路径";
+  categorySearch.placeholder = "搜索分类或路径";
   categorySearch.setAttribute("aria-label", "搜索全部分类");
   const clearSearch = make("button", "mj-small-action mj-filter-clear", "清除");
   clearSearch.type = "button";
+  clearSearch.setAttribute("aria-label", "清除搜索");
   clearSearch.hidden = true;
   searchRow.append(categorySearch, clearSearch);
-  filterBar.appendChild(searchRow);
+  filterTop.append(filterHead, searchRow);
+  filterBar.appendChild(filterTop);
+
+  const filterNav = make("div", "mj-filter-nav");
+  filterNav.hidden = true;
+  const navTrail = make("div", "mj-filter-nav-trail");
+  const backButton = make("button", "mj-small-action mj-filter-back", "");
+  backButton.type = "button";
   const pathRow = make("nav", "mj-filter-path");
   pathRow.setAttribute("aria-label", "当前分类路径");
-  filterBar.appendChild(pathRow);
-  const filterStatus = make("div", "mj-filter-status");
-  filterStatus.setAttribute("role", "status");
-  filterBar.appendChild(filterStatus);
-  categorySearch.addEventListener("input", () => { if (!bulkBusy) paintChips(); });
-  clearSearch.addEventListener("click", () => {
-    if (bulkBusy) return;
-    categorySearch.value = "";
-    paintChips();
-    categorySearch.focus();
-  });
+  navTrail.append(backButton, pathRow);
+  const navActions = make("div", "mj-filter-nav-actions");
+  filterNav.append(navTrail, navActions);
+  filterBar.appendChild(filterNav);
 
   const chipRow = make("div", "mj-filter-chips");
   filterBar.appendChild(chipRow);
 
   const listRegion = make("div", "mj-index-list");
+  const footRegion = make("div", "mj-index-foot");
   const bulkTools = make("section", "mj-bulk-tools");
   bulkTools.setAttribute("aria-label", "日记批量归类");
   const bulkHead = make("div", "mj-bulk-controls");
@@ -177,8 +182,10 @@
   container.appendChild(filterBar);
   container.appendChild(bulkTools);
   container.appendChild(listRegion);
+  container.appendChild(footRegion);
 
   let activeCategory = null;
+  let ownOnly = false;
   let shown = 0;
   let moreButton = null;
   let lastMonth = "";
@@ -251,6 +258,10 @@
     });
     bulkTools.querySelectorAll("button, select").forEach(control => { control.disabled = bulkBusy; });
     filterBar.querySelectorAll("button, input").forEach(control => { control.disabled = bulkBusy; });
+    filterBar.querySelectorAll("a.mj-filter-hub-link").forEach(link => {
+      link.classList.toggle("is-disabled", bulkBusy);
+      link.setAttribute("aria-disabled", String(bulkBusy));
+    });
     if (moreButton) moreButton.disabled = bulkBusy;
     selectVisible.disabled = bulkBusy || !pool.length;
     clearSelection.disabled = bulkBusy || !selected.size;
@@ -327,8 +338,49 @@
     });
   });
 
+  function searchMatches(query) {
+    if (!query) return [];
+    return categoryNodes.filter(node => M.categorySearchKey(node.name).includes(query));
+  }
+
+  categorySearch.addEventListener("input", () => { if (!bulkBusy) paintChips(); });
+  categorySearch.addEventListener("keydown", event => {
+    if (bulkBusy) return;
+    if (event.key === "Escape") {
+      if (categorySearch.value) {
+        event.preventDefault();
+        event.stopPropagation();
+        categorySearch.value = "";
+        paintChips();
+      } else {
+        categorySearch.blur();
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      const query = M.categorySearchKey(categorySearch.value);
+      if (!query) return;
+      const hits = searchMatches(query);
+      if (!hits.length) return;
+      event.preventDefault();
+      const exact = hits.find(node => M.categorySearchKey(node.name) === query || M.categorySearchKey(node.leaf) === query);
+      pick((exact || hits[0]).name);
+    }
+  });
+  clearSearch.addEventListener("click", () => {
+    if (bulkBusy) return;
+    categorySearch.value = "";
+    paintChips();
+    categorySearch.focus();
+  });
+  backButton.addEventListener("click", () => {
+    if (bulkBusy || !activeCategory) return;
+    pick(M.parentOf(activeCategory) || null);
+  });
+
   function matches(entry) {
-    return !activeCategory || M.isUnder(entry.category, activeCategory);
+    if (!activeCategory) return true;
+    return ownOnly ? entry.category === activeCategory : M.isUnder(entry.category, activeCategory);
   }
 
   function visibleEntries() {
@@ -369,62 +421,132 @@
     renderMore();
   }
 
+  function updateFoot(visibleCount) {
+    footRegion.textContent = activeCategory
+      ? (ownOnly ? "仅本级 " : "当前筛选 ") + visibleCount + " 篇 · 全部共 " + entries.length + " 篇日记"
+      : "共 " + entries.length + " 篇日记";
+  }
+
   function renderList() {
     listRegion.replaceChildren();
     shown = 0;
     lastMonth = "";
     moreButton = null;
     const pool = visibleEntries();
+    updateFoot(pool.length);
     if (!pool.length) {
-      listRegion.appendChild(make("div", "mj-index-empty", "\u8fd9\u4e2a\u5206\u7c7b\u8fd8\u6ca1\u6709\u65e5\u8bb0"));
+      listRegion.appendChild(make("div", "mj-index-empty", ownOnly
+        ? "本级暂无直接归属的日记，可切回「含子分类」查看"
+        : "\u8fd9\u4e2a\u5206\u7c7b\u8fd8\u6ca1\u6709\u65e5\u8bb0"));
       return;
     }
     flush(BATCH);
   }
 
+  function setOwnOnly(next) {
+    if (bulkBusy || ownOnly === next) return;
+    ownOnly = next;
+    paintChips();
+    renderList();
+    clearPreview();
+    updateBulk();
+  }
+
   function paintChips() {
+    const activeNode = activeCategory ? categoryMap.get(activeCategory) : null;
+    const hasChildren = !!(activeNode && activeNode.children.length);
+    const parent = activeCategory ? M.parentOf(activeCategory) : "";
+    const ownCount = activeCategory ? (counts.get(activeCategory) || 0) : entries.length;
+    const totalCount = activeCategory ? (activeNode ? activeNode.total : entries.filter(entry => M.isUnder(entry.category, activeCategory)).length) : entries.length;
+
+    filterNav.hidden = !activeCategory;
     pathRow.replaceChildren();
-    const parts = M.splitPath(activeCategory);
-    [ALL, ...parts].forEach((part, i) => {
-      if (i) {
-        const separator = make("span", "mj-filter-separator", "›");
-        separator.setAttribute("aria-hidden", "true");
-        pathRow.appendChild(separator);
+    navActions.replaceChildren();
+    if (activeCategory) {
+      backButton.textContent = "‹ " + (parent ? M.leafOf(parent) : ALL);
+      backButton.title = "返回" + (parent ? "「" + M.categoryLabel(parent) + "」" : "全部分类");
+      backButton.disabled = bulkBusy;
+
+      const parts = M.splitPath(activeCategory);
+      [ALL, ...parts].forEach((part, i) => {
+        if (i) {
+          const separator = make("span", "mj-filter-separator", "›");
+          separator.setAttribute("aria-hidden", "true");
+          pathRow.appendChild(separator);
+        }
+        const path = parts.slice(0, i).join(M.SEP);
+        const step = make("button", "mj-filter-path-step", part);
+        step.type = "button";
+        step.dataset.category = path;
+        if (i === parts.length) step.setAttribute("aria-current", "page");
+        step.disabled = bulkBusy;
+        step.addEventListener("click", () => pick(path || null));
+        pathRow.appendChild(step);
+      });
+
+      if (hasChildren) {
+        const scope = make("div", "mj-filter-scope");
+        scope.setAttribute("role", "group");
+        scope.setAttribute("aria-label", "筛选范围");
+        [
+          { key: "tree", label: "含子分类 " + totalCount, active: !ownOnly, next: false },
+          { key: "own", label: "仅本级 " + ownCount, active: ownOnly, next: true }
+        ].forEach(item => {
+          const btn = make("button", "mj-filter-scope-btn" + (item.active ? " is-active" : ""), item.label);
+          btn.type = "button";
+          btn.dataset.scope = item.key;
+          btn.setAttribute("aria-pressed", String(item.active));
+          btn.disabled = bulkBusy;
+          btn.addEventListener("click", () => setOwnOnly(item.next));
+          scope.appendChild(btn);
+        });
+        navActions.appendChild(scope);
       }
-      const path = parts.slice(0, i).join(M.SEP);
-      const step = make("button", "mj-filter-path-step", part);
-      step.type = "button";
-      step.dataset.category = path;
-      if (i === parts.length) step.setAttribute("aria-current", "page");
-      step.disabled = bulkBusy;
-      step.addEventListener("click", () => pick(path || null));
-      pathRow.appendChild(step);
-    });
+
+      const hubLink = M.link(M.hubLink(activeCategory), "分类页 ↗", "mj-filter-hub-link");
+      hubLink.title = "打开「" + M.categoryLabel(activeCategory) + "」分类页";
+      hubLink.classList.toggle("is-disabled", bulkBusy);
+      hubLink.setAttribute("aria-disabled", String(bulkBusy));
+      hubLink.addEventListener("click", event => { if (bulkBusy) event.preventDefault(); });
+      navActions.appendChild(hubLink);
+    }
 
     chipRow.replaceChildren();
     const query = M.categorySearchKey(categorySearch.value);
     clearSearch.hidden = !categorySearch.value;
-    const nodes = categoryNodes.filter(node => query
-      ? M.categorySearchKey(node.name).includes(query)
-      : M.parentOf(node.name) === (activeCategory || ""));
+    const listParent = !activeCategory ? "" : hasChildren ? activeCategory : parent;
+    const nodes = query
+      ? searchMatches(query)
+      : categoryNodes.filter(node => M.parentOf(node.name) === listParent);
+
     filterStatus.textContent = query
-      ? "找到 " + nodes.length + " 个分类 · 点击查看日记"
+      ? (nodes.length ? "找到 " + nodes.length + " 个分类 · 回车或点击查看" : "未找到匹配分类")
       : activeCategory
-        ? "本级 " + (counts.get(activeCategory) || 0) + " 篇 · 含子分类共 " + visibleEntries().length + " 篇"
-        : "全部 " + entries.length + " 篇 · 选择分类逐级查看";
+        ? (hasChildren
+          ? (ownOnly ? "仅本级 " + ownCount + " 篇" : "共 " + totalCount + " 篇 · 本级 " + ownCount + " 篇")
+          : totalCount + " 篇")
+        : "共 " + entries.length + " 篇";
+
     if (!nodes.length) {
       chipRow.appendChild(make("div", "mj-filter-empty", query
         ? "没有匹配的分类，试试其他名称或路径。"
-        : "已到最末级分类，可点击上方路径返回。"));
+        : "暂无可选分类。"));
       return;
     }
+
     const row = make("div", "mj-filter-row");
     nodes.forEach(node => {
       const label = query ? M.categoryLabel(node.name) : node.leaf;
+      const isActive = node.name === activeCategory;
       const chip = make("button", "mj-filter-chip");
       chip.type = "button";
       chip.dataset.category = node.name;
-      chip.title = M.categoryLabel(node.name) + "（本级 " + node.own + " 篇，含子分类共 " + node.total + " 篇）";
+      if (isActive) chip.classList.add("is-active");
+      if (!node.total) chip.classList.add("is-empty");
+      chip.setAttribute("aria-pressed", String(isActive));
+      chip.title = isActive && !query
+        ? M.categoryLabel(node.name) + "（再次点击返回" + (parent ? "「" + M.leafOf(parent) + "」" : "全部") + "）"
+        : M.categoryLabel(node.name) + "（本级 " + node.own + " 篇，含子分类共 " + node.total + " 篇）";
       chip.setAttribute("aria-label", "查看分类：" + M.categoryLabel(node.name) + "，" + node.total + " 篇");
       chip.appendChild(make("span", "mj-filter-name", label));
       chip.appendChild(make("span", "mj-filter-count", String(node.total)));
@@ -435,7 +557,10 @@
         chip.appendChild(arrow);
       }
       chip.disabled = bulkBusy;
-      chip.addEventListener("click", () => pick(node.name));
+      chip.addEventListener("click", () => {
+        if (!query && isActive) pick(parent || null);
+        else pick(node.name);
+      });
       row.appendChild(chip);
     });
     chipRow.appendChild(row);
@@ -444,6 +569,7 @@
   function pick(name) {
     if (bulkBusy) return;
     activeCategory = name;
+    ownOnly = false;
     categorySearch.value = "";
     paintChips();
     renderList();
@@ -455,6 +581,4 @@
   paintChips();
   renderList();
   updateBulk();
-
-  container.appendChild(make("div", "mj-index-foot", "\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0"));
 })();
