@@ -300,31 +300,36 @@
       assert(view.host.querySelector(".mj-bulk-selection-status").textContent.includes("50"), "换目标时丢失所选日记");
     } finally { f.cleanup(); }
   });
-  await test("索引逐级浏览、末级同级快切与面包屑返回", async () => {
+  await test("索引逐级浏览、进入分类自动收起父级与面包屑返回", async () => {
     const { f } = await indexFixture();
     try {
       const { host } = await f.index();
       const chip = name => host.querySelector('.mj-filter-chip[data-category="' + name + '"]');
+      assert(!host.querySelector(".mj-filter-top").hidden, "顶层应显示分类查看栏");
       assert(host.querySelector(".mj-filter-nav").hidden, "顶层未收起路径导航栏");
       assert(chip("工作") && !chip("工作/AI"), "顶层混入子分类");
       chip("生活").click();
       assert(!host.querySelector(".mj-filter-nav").hidden, "筛选后未显示路径导航栏");
-      assert(chip("生活").classList.contains("is-active") && chip("工作"), "末级未保留同级标签并高亮当前项");
+      assert(host.querySelector(".mj-filter-top").hidden, "进入分类后未隐藏顶部栏");
+      assert(host.querySelector(".mj-filter-chips").hidden, "进入无子分类的末级后未收起父级与同级标签");
       assert(host.querySelector(".mj-index-foot").textContent.includes("25"), "页脚未同步当前筛选篇数");
-      chip("生活").click();
-      assert(host.querySelector(".mj-filter-nav").hidden && !chip("生活").classList.contains("is-active"), "再次点击当前叶分类未退回上级");
+      host.querySelector(".mj-filter-back").click();
+      assert(host.querySelector(".mj-filter-nav").hidden && !host.querySelector(".mj-filter-top").hidden, "点返回上级未退回顶层");
       chip("工作").click();
+      assert(host.querySelector(".mj-filter-top").hidden, "进入父分类后未隐藏顶部栏");
+      assert(!host.querySelector(".mj-filter-chips").hidden, "父分类应展示直属子分类");
       assert(chip("工作/AI") && !chip("生活"), "未仅列出当前层的直属子分类");
       assert(host.querySelectorAll(".mj-index-entry").length === 25, "父分类未保留本级日记");
       assert(host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "工作", "路径未标记当前位置");
       assert(host.querySelector(".mj-filter-hub-link"), "缺少打开分类页入口");
       chip("工作/AI").click();
-      assert(chip("工作/AI") && chip("工作/AI").classList.contains("is-active"), "末级子分类未保留同级高亮");
+      assert(host.querySelector(".mj-filter-chips").hidden, "进入末级子分类后未隐藏分类标签区");
+      assert(host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "AI", "路径未标记当前子分类");
       host.querySelector(".mj-filter-back").click();
       assert(host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "工作", "返回上级按钮未回到父级");
-      assert(chip("工作/AI") && !chip("工作/AI").classList.contains("is-active"), "返回父级后子分类仍处于激活态");
+      assert(!host.querySelector(".mj-filter-chips").hidden && chip("工作/AI"), "返回父级后未恢复直属子分类列表");
       host.querySelector('.mj-filter-path-step[data-category=""]').click();
-      assert(chip("生活") && !chip("工作/AI"), "无法返回全部分类");
+      assert(!host.querySelector(".mj-filter-top").hidden && chip("生活") && !chip("工作/AI"), "无法返回全部分类");
       assert(host.querySelectorAll(".mj-index-entry").length === 40, "返回全部未恢复分页");
       assert(host.querySelector(".mj-index-foot").textContent === "共 50 篇日记", "返回全部未恢复总篇数页脚");
     } finally { f.cleanup(); }
@@ -372,11 +377,17 @@
       assert(host.querySelectorAll(".mj-index-entry").length === 40, "仅搜索分类就改变了日记筛选");
       search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       assert(search.value === "", "回车选中结果后未退出搜索");
+      assert(host.querySelector(".mj-filter-top").hidden, "选中分类后未自动收起搜索栏");
       assert(host.querySelectorAll(".mj-filter-path-step").length === 3, "搜索后路径不完整");
+      host.querySelector(".mj-filter-search-toggle").click();
+      assert(!host.querySelector(".mj-filter-top").hidden, "点击搜索按钮未展开搜索栏");
       search.value = "AI"; search.dispatchEvent(new Event("input"));
       assert(host.querySelector('.mj-filter-chip[data-category="工作/AI"]').classList.contains("is-active"), "搜索结果未标记当前已选分类");
       search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       assert(search.value === "" && host.querySelector('.mj-filter-path-step[aria-current="page"]').textContent === "AI", "Esc 清空搜索丢失当前位置");
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      assert(host.querySelector(".mj-filter-top").hidden, "空搜索按 Esc 未收起搜索栏");
+      host.querySelector(".mj-filter-search-toggle").click();
       search.value = "不存在"; search.dispatchEvent(new Event("input"));
       assert(host.querySelector(".mj-filter-empty").textContent.includes("没有匹配"), "无搜索结果缺少提示");
       host.querySelector(".mj-filter-clear").click();
@@ -406,7 +417,7 @@
 
       const returned = await f.index();
       assert(returned.host.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "AI", "返回后未保持在子分类");
-      assert(returned.host.querySelector('.mj-filter-chip[data-category="工作/AI"]')?.classList.contains("is-active"), "返回后子分类未保持激活态");
+      assert(returned.host.querySelector(".mj-filter-top").hidden && returned.host.querySelector(".mj-filter-chips").hidden, "返回末级子分类后未保持精简收起状态");
       assert(returned.host.querySelectorAll(".mj-index-entry").length === 45, "返回后未保持子分类筛选与分页");
 
       returned.host.querySelector(".mj-filter-back").click();
@@ -495,6 +506,66 @@
       assert(hostB2.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "生活", "标签页 B 状态丢失或被覆盖");
       assert(!f.win.__MOJI_VIEW_STATE__.index["leaf-diary"], "误写入了无关活动标签页的状态槽");
     } finally { f.cleanup(); }
+  });
+  await test("日记右键菜单默认仅保留移动与删除，分类支持逐级展开与搜索", async () => {
+    const f = await fixture();
+    try {
+      const page = { type: "diary", category: "工作/AI", file: { path: "test.md", name: "测试日记" } };
+      const list = ["生活", "工作", "工作/AI", "甲", "甲/乙", "甲/乙/丙", "甲/乙/丙/丁", "未分类"];
+      let movedTo = "";
+      f.mock.vault.read = async () => "<!-- moji-generated:start -->\n<!-- moji-hub:v4 -->\n<!-- moji-generated:end -->";
+      f.mock.vault.create = async path => ({ path, extension: "md" });
+      f.mock.vault.createFolder = async path => ({ path, children: [] });
+      f.mock.fileManager = {
+        processFrontMatter: async (file, fn) => {
+          const data = { type: "diary", category: "工作/AI" };
+          fn(data);
+          movedTo = data.category;
+        }
+      };
+      f.M.showPageMenu({ preventDefault() {}, stopPropagation() {}, clientX: 80, clientY: 90 }, page, list);
+      await tick();
+
+      const menu = f.doc.querySelector(".mj-context-menu");
+      assert(menu, "未渲染右键菜单");
+      const rootItems = menu.querySelectorAll(".mj-context-item");
+      assert(rootItems.length === 2, "默认右键菜单项数过多，应仅展示移动到分类与删除");
+      assert(menu.querySelector('[data-action="move"]')?.textContent.includes("AI"), "未显示当前分类提示");
+
+      menu.querySelector('[data-action="move"]').click();
+      assert(menu.classList.contains("is-category-view"), "未切换到分类选择视图");
+      assert(menu.querySelector('[data-category="工作"]') && !menu.querySelector('[data-category="工作/AI"]'), "顶层分类混入子分类");
+      assert(menu.querySelector('[data-category="工作"]')?.classList.contains("is-ancestor-current"), "父分类未标记当前子分类所在分支");
+
+      menu.querySelector('[data-enter="工作"]').click();
+      assert(menu.querySelector('.mj-context-self[data-category="工作"]'), "进入父级后缺少直接归入父级项");
+      assert(menu.querySelector('[data-category="工作/AI"]')?.classList.contains("is-current"), "子分类未标记当前项");
+
+      menu.querySelector(".mj-context-back").click();
+      assert(menu.querySelector('[data-category="生活"]'), "返回上一级未回到顶层分类");
+      menu.querySelector(".mj-context-back").click();
+      assert(menu.querySelectorAll(".mj-context-item").length === 2, "从顶层分类返回未回到主菜单");
+
+      menu.querySelector('[data-action="move"]').click();
+      const search = menu.querySelector(".mj-context-search");
+      assert(search, "多分类下缺少搜索框");
+      search.value = "甲 / 乙 / 丙 / 丁";
+      search.dispatchEvent(new Event("input"));
+      assert(menu.querySelectorAll(".mj-context-list .mj-context-item").length === 1, "右键菜单路径搜索结果数量异常");
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await tick();
+      assert(movedTo === "甲/乙/丙/丁", "回车未能移动到搜索目标分类");
+      assert(!f.doc.querySelector(".mj-context-menu"), "移动后未关闭右键菜单");
+      assert([...f.listeners.values()].every(set => !set.size), "关闭菜单后残留窗口监听");
+
+      f.M.showPageMenu({ preventDefault() {}, stopPropagation() {}, clientX: 80, clientY: 90 }, page, list);
+      await tick();
+      f.doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      assert(!f.doc.querySelector(".mj-context-menu"), "Escape 未关闭右键菜单");
+    } finally {
+      f.M.closeMenu();
+      f.cleanup();
+    }
   });
   for (const viewName of ["home", "index"]) {
     await test((viewName === "home" ? "首页" : "索引") + "空正文预览分类，有正文保留摘要", async () => {

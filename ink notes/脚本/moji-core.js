@@ -5,7 +5,7 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  const VERSION = 5;
+  const VERSION = 6;
   if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
@@ -947,8 +947,13 @@
   /* ---------- 右键菜单 ---------- */
 
   let activeMenu = null;
+  let activeMenuCleanup = null;
 
   function closeMenu() {
+    if (activeMenuCleanup) {
+      activeMenuCleanup();
+      activeMenuCleanup = null;
+    }
     if (activeMenu) {
       activeMenu.remove();
       activeMenu = null;
@@ -960,54 +965,290 @@
     event.stopPropagation();
     closeMenu();
 
-    const menu = el("div", "mj-context-menu");
-    menu.setAttribute("role", "menu");
-    menu.appendChild(el("div", "mj-context-heading", "\u79fb\u52a8\u5230\u5206\u7c7b"));
+    const rawList = Array.isArray(list) && list.length ? list : categories([]);
+    const collected = [];
+    rawList.forEach(value => {
+      const path = canonicalName(value);
+      if (path && collected.indexOf(path) < 0) collected.push(path);
+    });
+    collected.slice().forEach(path => {
+      let parent = parentOf(path);
+      while (parent) {
+        if (collected.indexOf(parent) < 0) collected.push(parent);
+        parent = parentOf(parent);
+      }
+    });
+    const allPaths = sortCategories(collected).filter(path => path !== HOLE);
+    allPaths.push(HOLE);
+
+    const childrenOf = parent => {
+      const kids = allPaths.filter(path => parentOf(path) === parent);
+      if (!parent) kids.sort((a, b) => (a === HOLE ? 1 : 0) - (b === HOLE ? 1 : 0));
+      return kids;
+    };
+    const hasChildren = path => allPaths.some(item => parentOf(item) === path);
 
     const current = canonicalName(page && page.category) || HOLE;
-    (list || categories([])).forEach(name => {
-      const path = canonicalName(name);
-      const item = el("button", "mj-context-item", depthOf(path) > 1 ? "\u2514 " + leafOf(path) : leafOf(path));
-      item.type = "button";
-      item.title = categoryLabel(path);
-      item.style.paddingLeft = 10 + (depthOf(path) - 1) * 14 + "px";
-      if (path === current) item.classList.add("is-current");
-      item.addEventListener("click", async clickEvent => {
+    const anchorX = event.clientX;
+    const anchorY = event.clientY;
+    const menu = el("div", "mj-context-menu");
+    menu.setAttribute("role", "menu");
+    menu.addEventListener("click", clickEvent => clickEvent.stopPropagation());
+
+    let mode = "root";
+    let browse = "";
+    let searchValue = "";
+
+    function reposition() {
+      const width = menu.offsetWidth || 196;
+      const height = menu.offsetHeight || 120;
+      const maxX = Math.max(12, window.innerWidth - width - 12);
+      const maxY = Math.max(12, window.innerHeight - height - 12);
+      menu.style.left = Math.max(12, Math.min(anchorX, maxX)) + "px";
+      menu.style.top = Math.max(12, Math.min(anchorY, maxY)) + "px";
+    }
+
+    async function moveTo(path) {
+      closeMenu();
+      try {
+        await setCategory(page, path);
+        refresh();
+      } catch (error) {
+        console.error("墨记：移动分类失败", error);
+        window.alert("移动分类失败：" + errorText(error));
+      }
+    }
+
+    function renderRoot() {
+      menu.replaceChildren();
+      menu.classList.remove("is-category-view");
+
+      const moveItem = el("button", "mj-context-item mj-context-sub");
+      moveItem.type = "button";
+      moveItem.dataset.action = "move";
+      moveItem.appendChild(el("span", "mj-context-label", "移动到分类"));
+      const hint = el("span", "mj-context-hint", leafOf(current) + " ›");
+      hint.title = categoryLabel(current);
+      moveItem.appendChild(hint);
+      moveItem.addEventListener("click", clickEvent => {
+        clickEvent.preventDefault();
+        clickEvent.stopPropagation();
+        mode = "category";
+        browse = "";
+        searchValue = "";
+        renderCategories();
+      });
+      menu.appendChild(moveItem);
+
+      menu.appendChild(el("div", "mj-context-divider"));
+
+      const remove = el("button", "mj-context-item is-danger", "\u5220\u9664");
+      remove.type = "button";
+      remove.dataset.action = "delete";
+      remove.addEventListener("click", async clickEvent => {
         clickEvent.preventDefault();
         clickEvent.stopPropagation();
         closeMenu();
-        try {
-          await setCategory(page, path);
-          refresh();
-        } catch (error) {
-          console.error("墨记：移动分类失败", error);
-          window.alert("移动分类失败：" + errorText(error));
+        await deleteDiary(page);
+        refresh();
+      });
+      menu.appendChild(remove);
+
+      reposition();
+    }
+
+    function renderCategories(keepSearchFocus) {
+      menu.replaceChildren();
+      menu.classList.add("is-category-view");
+
+      const nav = el("div", "mj-context-nav");
+      const up = browse ? parentOf(browse) : "";
+      const back = el("button", "mj-context-back", browse ? "‹ " + (up ? leafOf(up) : "顶层") : "‹ 返回");
+      back.type = "button";
+      back.addEventListener("click", clickEvent => {
+        clickEvent.preventDefault();
+        clickEvent.stopPropagation();
+        if (browse) {
+          browse = up;
+          renderCategories();
+        } else {
+          mode = "root";
+          searchValue = "";
+          renderRoot();
         }
       });
-      menu.appendChild(item);
-    });
+      nav.appendChild(back);
 
-    menu.appendChild(el("div", "mj-context-divider"));
-    const remove = el("button", "mj-context-item is-danger", "\u5220\u9664");
-    remove.type = "button";
-    remove.addEventListener("click", async clickEvent => {
-      clickEvent.preventDefault();
-      clickEvent.stopPropagation();
-      closeMenu();
-      await deleteDiary(page);
-      refresh();
-    });
-    menu.appendChild(remove);
+      const title = el("span", "mj-context-title", browse ? leafOf(browse) : "移动到分类");
+      title.title = browse ? categoryLabel(browse) : "移动到分类";
+      nav.appendChild(title);
+      menu.appendChild(nav);
+
+      let searchInput = null;
+      if (allPaths.length > 6) {
+        searchInput = el("input", "mj-context-search");
+        searchInput.type = "search";
+        searchInput.placeholder = "搜索分类…";
+        searchInput.setAttribute("aria-label", "搜索目标分类");
+        searchInput.value = searchValue;
+        menu.appendChild(searchInput);
+      }
+
+      const listBox = el("div", "mj-context-list");
+      menu.appendChild(listBox);
+
+      const paintList = () => {
+        listBox.replaceChildren();
+        const query = categorySearchKey(searchValue);
+
+        if (query) {
+          const hits = allPaths.filter(path => categorySearchKey(path).includes(query));
+          if (!hits.length) {
+            listBox.appendChild(el("div", "mj-context-empty", "没有匹配的分类"));
+            reposition();
+            return;
+          }
+          hits.forEach(path => {
+            const item = el("button", "mj-context-item", categoryLabel(path));
+            item.type = "button";
+            item.dataset.category = path;
+            item.title = categoryLabel(path);
+            if (path === current) item.classList.add("is-current");
+            item.addEventListener("click", clickEvent => {
+              clickEvent.preventDefault();
+              clickEvent.stopPropagation();
+              moveTo(path);
+            });
+            listBox.appendChild(item);
+          });
+          reposition();
+          return;
+        }
+
+        if (browse) {
+          const selfItem = el("button", "mj-context-item mj-context-self", "归入「" + leafOf(browse) + "」");
+          selfItem.type = "button";
+          selfItem.dataset.category = browse;
+          selfItem.title = categoryLabel(browse);
+          if (browse === current) selfItem.classList.add("is-current");
+          selfItem.addEventListener("click", clickEvent => {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+            moveTo(browse);
+          });
+          listBox.appendChild(selfItem);
+          listBox.appendChild(el("div", "mj-context-divider"));
+        }
+
+        const kids = childrenOf(browse);
+        kids.forEach(path => {
+          const isParent = hasChildren(path);
+          if (!isParent) {
+            const item = el("button", "mj-context-item", leafOf(path));
+            item.type = "button";
+            item.dataset.category = path;
+            item.title = categoryLabel(path);
+            if (path === current) item.classList.add("is-current");
+            item.addEventListener("click", clickEvent => {
+              clickEvent.preventDefault();
+              clickEvent.stopPropagation();
+              moveTo(path);
+            });
+            listBox.appendChild(item);
+            return;
+          }
+
+          const row = el("div", "mj-context-branch");
+          const pickBtn = el("button", "mj-context-item mj-context-pick", leafOf(path));
+          pickBtn.type = "button";
+          pickBtn.dataset.category = path;
+          pickBtn.title = "移动到「" + categoryLabel(path) + "」";
+          if (path === current) pickBtn.classList.add("is-current");
+          else if (isUnder(current, path)) pickBtn.classList.add("is-ancestor-current");
+          pickBtn.addEventListener("click", clickEvent => {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+            moveTo(path);
+          });
+
+          const enterBtn = el("button", "mj-context-enter", "›");
+          enterBtn.type = "button";
+          enterBtn.dataset.enter = path;
+          enterBtn.title = "查看「" + leafOf(path) + "」的子分类";
+          enterBtn.setAttribute("aria-label", "查看「" + categoryLabel(path) + "」的子分类");
+          enterBtn.addEventListener("click", clickEvent => {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+            browse = path;
+            renderCategories();
+          });
+
+          row.append(pickBtn, enterBtn);
+          listBox.appendChild(row);
+        });
+        reposition();
+      };
+
+      if (searchInput) {
+        searchInput.addEventListener("input", () => {
+          searchValue = searchInput.value;
+          paintList();
+        });
+        searchInput.addEventListener("keydown", keyEvent => {
+          if (keyEvent.key === "Escape") {
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            if (searchValue) {
+              searchValue = "";
+              searchInput.value = "";
+              paintList();
+            } else {
+              closeMenu();
+            }
+            return;
+          }
+          if (keyEvent.key === "Enter") {
+            const query = categorySearchKey(searchValue);
+            if (!query) return;
+            const hits = allPaths.filter(path => categorySearchKey(path).includes(query));
+            if (!hits.length) return;
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            const exact = hits.find(path => categorySearchKey(path) === query || categorySearchKey(leafOf(path)) === query);
+            moveTo(exact || hits[0]);
+          }
+        });
+      }
+
+      paintList();
+      if (keepSearchFocus && searchInput) searchInput.focus();
+    }
 
     document.body.appendChild(menu);
-    const width = menu.offsetWidth || 180;
-    const height = menu.offsetHeight || 260;
-    menu.style.left = Math.max(12, Math.min(event.clientX, window.innerWidth - width - 12)) + "px";
-    menu.style.top = Math.max(12, Math.min(event.clientY, window.innerHeight - height - 12)) + "px";
     activeMenu = menu;
-    window.setTimeout(() => {
-      document.addEventListener("click", closeMenu, { once: true });
+    renderRoot();
+
+    const onOutside = outsideEvent => {
+      if (!menu.contains(outsideEvent.target)) closeMenu();
+    };
+    const onKeydown = keyEvent => {
+      if (keyEvent.key === "Escape") closeMenu();
+    };
+    const onResize = () => reposition();
+    const timer = window.setTimeout(() => {
+      document.addEventListener("click", onOutside);
+      document.addEventListener("contextmenu", onOutside);
+      document.addEventListener("keydown", onKeydown);
+      window.addEventListener("resize", onResize);
     }, 0);
+
+    activeMenuCleanup = () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("click", onOutside);
+      document.removeEventListener("contextmenu", onOutside);
+      document.removeEventListener("keydown", onKeydown);
+      window.removeEventListener("resize", onResize);
+    };
   }
 
   /* ---------- 数据 ---------- */

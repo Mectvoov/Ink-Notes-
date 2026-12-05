@@ -3,7 +3,7 @@
  * 全部共用逻辑来自 ink notes/脚本/moji-core.js。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 5) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 6) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
