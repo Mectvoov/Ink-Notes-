@@ -432,7 +432,6 @@ body.theme-dark {
 }
 
 /* 分类快捷入口、批量预览与单步撤销。 */
-.mj-picker { flex-wrap: wrap; }
 .mj-picker-quick { border-bottom: 1px dashed var(--mj-line); padding-bottom: 8px; margin-bottom: 6px; }
 .mj-picker-quick-heading { color: var(--mj-muted); font-size: 11px; letter-spacing: 0.04em; margin: 7px 4px 3px; }
 .mj-picker-quick-button { max-width: 100%; white-space: normal; height: auto; margin: 2px; }
@@ -473,13 +472,6 @@ body.theme-dark {
   margin: 8px 0;
 }
 
-.mj-category-crumb-text {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px;
-}
-
 .mj-category-path-step {
   background: transparent;
   border: 0;
@@ -517,13 +509,14 @@ body.theme-dark {
 }
 
 .mj-category-crumb-text {
+  align-items: center;
   color: var(--mj-ink);
+  display: flex;
   flex: 1;
+  flex-wrap: wrap;
   font-size: 12.5px;
+  gap: 3px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .mj-category-bar-count {

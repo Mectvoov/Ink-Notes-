@@ -4,7 +4,7 @@
  * 顶部逐级浏览分类，支持路径返回与全局分类搜索。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -33,82 +33,43 @@
     return;
   }
 
-  /* ---------- 逐篇构建行（只建一次，筛选时复用） ---------- */
+  /* ---------- 逐篇构建行（并发读取缓存，筛选时复用） ---------- */
 
   const entries = [];
   const counts = new Map();
-
+  const datedPages = [];
   for (const page of pages) {
     const day = M.date(M.pageDate(page));
-    if (!day) continue;
-
-    const category = M.canonicalName(page.category) || M.HOLE;
-    counts.set(category, (counts.get(category) || 0) + 1);
-
-    const file = app.vault.getAbstractFileByPath(page.file.path);
-    let raw = "";
-    let summary = "";
-    if (file) {
-      try {
-        raw = await app.vault.cachedRead(file);
-      } catch (err) {
-        raw = "";
-      }
-      summary = await M.cachedExcerpt(file);
-    }
-
-    const row = make("div", "mj-index-entry");
-    row.dataset.category = category;
-    const selectionLabel = make("label", "mj-entry-select");
-    selectionLabel.hidden = true;
-    const checkbox = make("input", "mj-entry-checkbox");
-    checkbox.type = "checkbox";
-    checkbox.setAttribute("aria-label", "选择日记：" + (page.file.name || page.file.path));
-    checkbox.addEventListener("change", () => {
-      if (bulkBusy) return;
-      if (checkbox.checked) selected.add(page.file.path);
-      else selected.delete(page.file.path);
-      clearPreview();
-      updateBulk();
-    });
-    selectionLabel.appendChild(checkbox);
-    row.appendChild(selectionLabel);
-
-    const dateBlock = make("div", "mj-index-date");
-    dateBlock.appendChild(make("strong", "", day.toFormat("dd")));
-    dateBlock.appendChild(make("span", "mj-index-time", M.formatTime(page.time)));
-    dateBlock.appendChild(make("span", "mj-index-weekday", M.weekdayShort(day)));
-
-    const copy = make("div", "mj-index-copy");
-    copy.appendChild(M.link(page.file.path, summary || M.categoryLabel(category), "mj-index-link"));
-
-    const meta = make("div", "mj-index-meta");
-    meta.appendChild(make("span", "", M.categoryLabel(category)));
-    if (page.mood) meta.appendChild(make("span", "", String(page.mood)));
-    if (page.weather) meta.appendChild(make("span", "", String(page.weather)));
-    copy.appendChild(meta);
-
-    row.appendChild(dateBlock);
-    row.appendChild(copy);
-
-    const imagePath = M.firstImage(raw);
-    const imageFile = imagePath ? M.resolveImage(imagePath) : null;
-    if (imageFile) {
-      const thumbnail = make("img", "mj-index-thumb");
-      thumbnail.src = app.vault.getResourcePath(imageFile);
-      thumbnail.alt = "";
-      row.classList.add("has-thumb");
-      row.appendChild(thumbnail);
-    }
-
-    row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
-    row.addEventListener("contextmenu", event => {
-      if (bulkMode) { event.preventDefault(); return; }
-      M.showPageMenu(event, page, categoryList);
-    });
-
-    entries.push({ row, month: M.chineseMonth(day), category, page, checkbox, selectionLabel });
+    if (day) datedPages.push({ page, day });
   }
+  const previews = await Promise.all(datedPages.map(({ page }) => {
+    const file = app.vault.getAbstractFileByPath(page.file.path);
+    return M.cachedPreview(file);
+  }));
+
+  datedPages.forEach(({ page, day }, i) => {
+    const built = M.buildDiaryRow(page, day, previews[i], {
+      selectable: true,
+      categories: categoryList,
+      canContextMenu: () => !bulkMode,
+      onSelect: checked => {
+        if (bulkBusy) return;
+        if (checked) selected.add(page.file.path);
+        else selected.delete(page.file.path);
+        clearPreview();
+        updateBulk();
+      }
+    });
+    counts.set(built.category, (counts.get(built.category) || 0) + 1);
+    entries.push({
+      row: built.row,
+      month: M.chineseMonth(day),
+      category: built.category,
+      page,
+      checkbox: built.checkbox,
+      selectionLabel: built.selectionLabel
+    });
+  });
 
   /* ---------- 分类查看条 ---------- */
 
@@ -184,29 +145,9 @@
   container.appendChild(listRegion);
   container.appendChild(footRegion);
 
-  const viewStore = window.__MOJI_VIEW_STATE__ || (window.__MOJI_VIEW_STATE__ = { index: {}, home: {} });
-  if (!viewStore.index) viewStore.index = {};
-
-  function resolveLeafKey() {
-    try {
-      const ws = app && app.workspace;
-      const leaves = ws && typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") : [];
-      const byDom = leaves.find(leaf => leaf && leaf.containerEl && typeof leaf.containerEl.contains === "function" && leaf.containerEl.contains(container));
-      if (byDom && byDom.id) return byDom.id;
-      const currentPath = dv && typeof dv.current === "function" ? dv.current()?.file?.path : "";
-      if (currentPath) {
-        const byPath = leaves.filter(leaf => leaf && leaf.view && leaf.view.file && leaf.view.file.path === currentPath);
-        if (byPath.length === 1 && byPath[0].id) return byPath[0].id;
-      }
-      const active = ws && (ws.mostRecentLeaf || ws.activeLeaf);
-      if (active && active.id && (!currentPath || !active.view || !active.view.file || active.view.file.path === currentPath)) {
-        return active.id;
-      }
-    } catch (err) {
-      /* 隔离测试环境无 workspace 时回退默认槽位 */
-    }
-    return "default";
-  }
+  const viewStore = M.getViewStore();
+  const currentPath = dv && typeof dv.current === "function" ? (dv.current()?.file?.path || "") : "";
+  const resolveLeafKey = () => M.leafKey(container, currentPath);
 
   let stateKey = resolveLeafKey();
   let activeCategory = null;

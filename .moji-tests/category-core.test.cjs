@@ -50,6 +50,7 @@ async function fixture(names, flags = {}) {
   const wsListeners = new Map();
   let activeFile = null;
   let processCount = 0;
+  let readCount = 0;
   const emit = (map, name, ...args) => {
     for (const fn of (map.get(name) || [])) fn(...args);
   };
@@ -66,7 +67,7 @@ async function fixture(names, flags = {}) {
     saveLocalStorage: (key, value) => { storage.set(key, structuredClone(value)); },
     vault: {
       getAbstractFileByPath: p => files.get(p) || null,
-      read: async f => f.content,
+      read: async f => { readCount += 1; return f.content; },
       cachedRead: async f => f.content,
       create: async (p, content) => {
         if (files.has(p)) throw Error('路径已占用');
@@ -144,6 +145,7 @@ async function fixture(names, flags = {}) {
     emitLeafChange: f => { activeFile = f; emit(wsListeners, 'active-leaf-change'); },
     setActiveFile: f => { activeFile = f; },
     getProcessCount: () => processCount,
+    getReadCount: () => readCount,
     cleanup: () => { if (typeof win.__MOJI_MTIME_CLEANUP__ === 'function') win.__MOJI_MTIME_CLEANUP__(); }
   };
 }
@@ -494,5 +496,40 @@ test('仅修改分类、批量归类与撤销不改日记时间，随后编辑�
     assert.equal(diary.fm.date, '2026-12-05', '改分类后真正编辑正文未能更新日期');
     assert.equal(diary.fm.time, '17:01:02', '改分类后真正编辑正文未能更新时间');
     assert.ok(diary.content.includes('<span class="mj-entry-time">17:01:02</span>'));
+  } finally { f.cleanup(); }
+});
+
+test('cachedPreview 与 ensureHub 按 mtime 缓存避免重复读盘，分类改名同步更新视图状态', async () => {
+  const f = await fixture(['工作', '工作/AI', '生活', '未分类']);
+  try {
+    const diary = f.put('ink notes/日记/2026/12/a.md', '---\ntype: diary\ncategory: 工作/AI\n---\n正文一段\n![[pic.png]]');
+    diary.stat = { mtime: 1000 };
+    const hub = f.files.get(ROOT + '工作.md');
+    hub.stat = { mtime: 2000 };
+
+    const readsBefore = f.getReadCount();
+    await f.M.ensureHub('工作');
+    await f.M.ensureHub('工作');
+    assert.equal(f.getReadCount() - readsBefore, 1, 'ensureHub 未命中 mtime 缓存，重复读盘');
+
+    // 验证 cachedPreview 在 mtime 不变时命中缓存、变化后刷新
+    const p1 = await f.M.cachedPreview(diary);
+    assert.equal(p1.summary, '正文一段');
+    assert.equal(p1.imagePath, 'pic.png');
+    diary.content = '---\ntype: diary\ncategory: 工作/AI\n---\n改了但mtime未变';
+    const p2 = await f.M.cachedPreview(diary);
+    assert.equal(p2.summary, '正文一段');
+    diary.stat = { mtime: 1001 };
+    const p3 = await f.M.cachedPreview(diary);
+    assert.equal(p3.summary, '改了但mtime未变');
+
+    // 验证分类改名同步更新已保存的标签页视图状态
+    const store = f.M.getViewStore();
+    store.index['leaf-1'] = { category: '工作/AI', ownOnly: false, shown: 40 };
+    store.home['leaf-1'] = { browse: '工作' };
+    const renamed = await f.M.renameCategory('工作', '项目', [{ file: { path: diary.path }, category: '工作/AI' }]);
+    assert.equal(renamed.ok, true);
+    assert.equal(store.index['leaf-1'].category, '项目/AI');
+    assert.equal(store.home['leaf-1'].browse, '项目');
   } finally { f.cleanup(); }
 });

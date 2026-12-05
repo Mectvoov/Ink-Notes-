@@ -3,7 +3,7 @@
  * 全部共用逻辑来自 ink notes/脚本/moji-core.js。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -20,30 +20,9 @@
   const container = dv.container;
   container.classList.add("mj-dashboard");
 
-  const viewStore = window.__MOJI_VIEW_STATE__ || (window.__MOJI_VIEW_STATE__ = { index: {}, home: {} });
-  if (!viewStore.home) viewStore.home = {};
-  if (!viewStore.index) viewStore.index = {};
-
-  function resolveLeafKey() {
-    try {
-      const ws = app && app.workspace;
-      const leaves = ws && typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") : [];
-      const byDom = leaves.find(leaf => leaf && leaf.containerEl && typeof leaf.containerEl.contains === "function" && leaf.containerEl.contains(container));
-      if (byDom && byDom.id) return byDom.id;
-      const currentPath = dv && typeof dv.current === "function" ? dv.current()?.file?.path : "";
-      if (currentPath) {
-        const byPath = leaves.filter(leaf => leaf && leaf.view && leaf.view.file && leaf.view.file.path === currentPath);
-        if (byPath.length === 1 && byPath[0].id) return byPath[0].id;
-      }
-      const active = ws && (ws.mostRecentLeaf || ws.activeLeaf);
-      if (active && active.id && (!currentPath || !active.view || !active.view.file || active.view.file.path === currentPath)) {
-        return active.id;
-      }
-    } catch (err) {
-      /* 隔离测试环境无 workspace 时回退默认槽位 */
-    }
-    return "default";
-  }
+  const viewStore = M.getViewStore();
+  const currentPath = dv && typeof dv.current === "function" ? (dv.current()?.file?.path || "") : "";
+  const resolveLeafKey = () => M.leafKey(container, currentPath);
 
   function resetIndexLink(linkNode) {
     linkNode.addEventListener("click", event => {
@@ -130,10 +109,16 @@
   index.appendChild(indexHead);
 
   if (pages.length) {
+    const recentPages = pages.slice(0, 10);
+    const recentPreviews = await Promise.all(recentPages.map(page => {
+      const file = app.vault.getAbstractFileByPath(page.file.path);
+      return M.cachedPreview(file);
+    }));
+    const categoryList = M.categories(pages);
     let currentMonth = "";
-    for (const page of pages.slice(0, 10)) {
+    recentPages.forEach((page, i) => {
       const day = M.date(M.pageDate(page));
-      if (!day) continue;
+      if (!day) return;
 
       const month = M.chineseMonth(day);
       if (month !== currentMonth) {
@@ -141,49 +126,9 @@
         index.appendChild(make("div", "mj-index-month", month));
       }
 
-      const file = app.vault.getAbstractFileByPath(page.file.path);
-      let raw = "";
-      let summary = "";
-      if (file) {
-        try {
-          raw = await app.vault.cachedRead(file);
-          summary = M.excerpt(raw);
-        } catch (err) {
-          summary = "";
-        }
-      }
-
-      const row = make("div", "mj-index-entry");
-      const dateBlock = make("div", "mj-index-date");
-      dateBlock.appendChild(make("strong", "", day.toFormat("dd")));
-      dateBlock.appendChild(make("span", "mj-index-time", M.formatTime(page.time)));
-      dateBlock.appendChild(make("span", "mj-index-weekday", M.weekdayShort(day)));
-
-      const copy = make("div", "mj-index-copy");
-      copy.appendChild(M.link(page.file.path, summary || M.categoryLabel(page.category) || M.HOLE, "mj-index-link"));
-      const meta = make("div", "mj-index-meta");
-      meta.appendChild(make("span", "", M.categoryLabel(page.category) || M.HOLE));
-      if (page.mood) meta.appendChild(make("span", "", String(page.mood)));
-      if (page.weather) meta.appendChild(make("span", "", String(page.weather)));
-      copy.appendChild(meta);
-
-      row.appendChild(dateBlock);
-      row.appendChild(copy);
-
-      const imagePath = M.firstImage(raw);
-      const imageFile = imagePath ? M.resolveImage(imagePath) : null;
-      if (imageFile) {
-        const thumbnail = make("img", "mj-index-thumb");
-        thumbnail.src = app.vault.getResourcePath(imageFile);
-        thumbnail.alt = "";
-        row.classList.add("has-thumb");
-        row.appendChild(thumbnail);
-      }
-
-      row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
-      row.addEventListener("contextmenu", event => M.showPageMenu(event, page, M.categories(pages)));
-      index.appendChild(row);
-    }
+      const built = M.buildDiaryRow(page, day, recentPreviews[i], { categories: categoryList });
+      index.appendChild(built.row);
+    });
 
     if (pages.length > 10) {
       const more = make("div", "mj-section-foot");
@@ -243,6 +188,14 @@
     }
   });
 
+  let currentPages = pages;
+  let categoryMapCache = M.categoryNodeMap(currentPages);
+
+  function refreshCategorySnapshot() {
+    currentPages = M.allPages();
+    categoryMapCache = M.categoryNodeMap(currentPages);
+  }
+
   async function runCategoryAction(task, onSuccess) {
     if (categoryBusy) return;
     categoryBusy = true;
@@ -255,7 +208,10 @@
     try {
       const result = await task();
       if (result && result.ok === false) throw new Error(result.error || "分类保存失败");
-      if (result !== false && onSuccess) onSuccess(result);
+      if (result !== false) {
+        refreshCategorySnapshot();
+        if (onSuccess) onSuccess(result);
+      }
     } catch (error) {
       categoryError = error && error.message ? error.message : "分类保存失败，请重试";
       const message = make("div", "mj-category-error", categoryError);
@@ -315,7 +271,7 @@
 
   function renderCategoryManager() {
     categoryManager.replaceChildren();
-    const map = M.categoryNodeMap(M.allPages());
+    const map = categoryMapCache;
     const query = M.categorySearchKey(categorySearch.value);
     const up = browse ? M.parentOf(browse) : "";
     const self = browse ? map.get(browse) : null;

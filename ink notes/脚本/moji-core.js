@@ -5,7 +5,7 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  const VERSION = 10;
+  const VERSION = 11;
   if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
@@ -393,24 +393,33 @@
   }
 
   const excerptCache = new Map();
+  const verifiedHubs = new Map();
 
-  async function cachedExcerpt(file) {
-    if (!file) return "";
+  async function cachedPreview(file) {
+    if (!file) return { summary: "", imagePath: "" };
     const stamp = file.stat && typeof file.stat.mtime === "number" ? file.stat.mtime : 0;
     const hit = excerptCache.get(file.path);
-    if (hit && hit.stamp === stamp) return hit.text;
-    let text = "";
+    if (hit && hit.stamp === stamp) return { summary: hit.summary, imagePath: hit.imagePath };
+    let raw = "";
     try {
-      text = excerpt(await app.vault.cachedRead(file));
+      raw = await app.vault.cachedRead(file);
     } catch (err) {
-      text = "";
+      raw = "";
     }
-    excerptCache.set(file.path, { stamp, text });
-    return text;
+    const summary = excerpt(raw);
+    const imagePath = firstImage(raw);
+    excerptCache.set(file.path, { stamp, summary, imagePath });
+    return { summary, imagePath };
+  }
+
+  async function cachedExcerpt(file) {
+    const preview = await cachedPreview(file);
+    return preview.summary;
   }
 
   function clearCache() {
     excerptCache.clear();
+    verifiedHubs.clear();
   }
 
   function firstImage(raw) {
@@ -422,13 +431,19 @@
 
   function resolveImage(imagePath) {
     if (!imagePath) return null;
-    return app.metadataCache.getFirstLinkpathDest(imagePath, "")
-      || app.vault.getAbstractFileByPath(imagePath)
-      || app.vault.getFiles().find(file => file.path.endsWith("/" + imagePath) || file.name === imagePath)
-      || null;
+    const byCache = app.metadataCache && typeof app.metadataCache.getFirstLinkpathDest === "function"
+      ? app.metadataCache.getFirstLinkpathDest(imagePath, "")
+      : null;
+    if (byCache) return byCache;
+    const byPath = app.vault && typeof app.vault.getAbstractFileByPath === "function"
+      ? app.vault.getAbstractFileByPath(imagePath)
+      : null;
+    if (byPath) return byPath;
+    const files = app.vault && typeof app.vault.getFiles === "function" ? app.vault.getFiles() : [];
+    return files.find(file => file.path.endsWith("/" + imagePath) || file.name === imagePath) || null;
   }
 
-  /* ---------- DOM ---------- */
+  /* ---------- DOM 与视图状态 ---------- */
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -442,6 +457,104 @@
     node.href = path;
     node.dataset.href = path;
     return node;
+  }
+
+  function getViewStore() {
+    const store = window.__MOJI_VIEW_STATE__ || (window.__MOJI_VIEW_STATE__ = { index: {}, home: {} });
+    if (!store.index) store.index = {};
+    if (!store.home) store.home = {};
+    return store;
+  }
+
+  function leafKey(container, expectedPath) {
+    try {
+      const ws = app && app.workspace;
+      const leaves = ws && typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") : [];
+      const byDom = container && leaves.find(leaf => leaf && leaf.containerEl && typeof leaf.containerEl.contains === "function" && leaf.containerEl.contains(container));
+      if (byDom && byDom.id) return byDom.id;
+      if (expectedPath) {
+        const byPath = leaves.filter(leaf => leaf && leaf.view && leaf.view.file && leaf.view.file.path === expectedPath);
+        if (byPath.length === 1 && byPath[0].id) return byPath[0].id;
+      }
+      const active = ws && (ws.mostRecentLeaf || ws.activeLeaf);
+      if (active && active.id && (!expectedPath || !active.view || !active.view.file || active.view.file.path === expectedPath)) {
+        return active.id;
+      }
+    } catch (err) {
+      /* 隔离测试环境无 workspace 时回退默认槽位 */
+    }
+    return "default";
+  }
+
+  function buildDiaryRow(page, day, preview, options) {
+    const opts = options || {};
+    const makeNode = (this && typeof this.el === "function") ? this.el : el;
+    const makeLink = (this && typeof this.link === "function") ? this.link : link;
+    const findImage = (this && typeof this.resolveImage === "function") ? this.resolveImage : resolveImage;
+    const openMenu = (this && typeof this.showPageMenu === "function") ? this.showPageMenu : showPageMenu;
+
+    const category = canonicalName(page && page.category) || HOLE;
+    const label = categoryLabel(category) || HOLE;
+    const summary = preview && preview.summary ? preview.summary : "";
+    const imagePath = preview && preview.imagePath ? preview.imagePath : "";
+
+    const row = makeNode("div", "mj-index-entry");
+    row.dataset.category = category;
+
+    let selectionLabel = null;
+    let checkbox = null;
+    if (opts.selectable) {
+      selectionLabel = makeNode("label", "mj-entry-select");
+      selectionLabel.hidden = true;
+      checkbox = makeNode("input", "mj-entry-checkbox");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", "选择日记：" + ((page.file && page.file.name) || (page.file && page.file.path) || ""));
+      if (typeof opts.onSelect === "function") {
+        checkbox.addEventListener("change", () => opts.onSelect(checkbox.checked));
+      }
+      selectionLabel.appendChild(checkbox);
+      row.appendChild(selectionLabel);
+    }
+
+    const dateBlock = makeNode("div", "mj-index-date");
+    dateBlock.appendChild(makeNode("strong", "", day.toFormat("dd")));
+    dateBlock.appendChild(makeNode("span", "mj-index-time", formatTime(page.time)));
+    dateBlock.appendChild(makeNode("span", "mj-index-weekday", weekdayShort(day)));
+
+    const copy = makeNode("div", "mj-index-copy");
+    copy.appendChild(makeLink(page.file.path, summary || label, "mj-index-link"));
+
+    const meta = makeNode("div", "mj-index-meta");
+    meta.appendChild(makeNode("span", "", label));
+    if (page.mood) meta.appendChild(makeNode("span", "", String(page.mood)));
+    if (page.weather) meta.appendChild(makeNode("span", "", String(page.weather)));
+    copy.appendChild(meta);
+
+    row.appendChild(dateBlock);
+    row.appendChild(copy);
+
+    const imageFile = imagePath ? findImage(imagePath) : null;
+    if (imageFile) {
+      const thumbnail = makeNode("img", "mj-index-thumb");
+      thumbnail.src = app.vault.getResourcePath(imageFile);
+      thumbnail.alt = "";
+      thumbnail.loading = "lazy";
+      thumbnail.decoding = "async";
+      row.classList.add("has-thumb");
+      row.appendChild(thumbnail);
+    }
+
+    row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
+    row.addEventListener("contextmenu", event => {
+      if (typeof opts.canContextMenu === "function" && !opts.canContextMenu()) {
+        event.preventDefault();
+        return;
+      }
+      const list = typeof opts.getCategories === "function" ? opts.getCategories() : opts.categories;
+      openMenu(event, page, list);
+    });
+
+    return { row, category, checkbox, selectionLabel };
   }
 
   /* ---------- 分类 ---------- */
@@ -742,10 +855,34 @@
   }
 
   function structureChanged(from, to) {
-    categoryState.recent = Array.from(new Set(categoryState.recent
-      .map(name => isUnder(name, from) ? (to ? to + name.slice(from.length) : "") : name).filter(Boolean)));
+    const remap = name => (isUnder(name, from) ? (to ? to + name.slice(from.length) : "") : name);
+    categoryState.recent = Array.from(new Set(categoryState.recent.map(remap).filter(Boolean)));
     categoryState.undo = null;
     saveCategoryState();
+    verifiedHubs.clear();
+
+    const store = window.__MOJI_VIEW_STATE__;
+    if (store && store.index) {
+      Object.keys(store.index).forEach(key => {
+        const item = store.index[key];
+        if (!item || !item.category || !isUnder(item.category, from)) return;
+        const next = remap(item.category);
+        if (next) item.category = next;
+        else {
+          item.category = parentOf(from) || null;
+          item.ownOnly = false;
+        }
+      });
+    }
+    if (store && store.home) {
+      Object.keys(store.home).forEach(key => {
+        const item = store.home[key];
+        if (!item || !item.browse || !isUnder(item.browse, from)) return;
+        const next = remap(item.browse) || parentOf(from);
+        if (next) item.browse = next;
+        else delete store.home[key];
+      });
+    }
   }
 
   async function trashCategoryFile(file) {
@@ -900,17 +1037,26 @@
       data.cssclasses = classes;
     });
     await app.vault.process(existing, raw => managedHubContent(raw, name));
+    verifiedHubs.delete(path);
     return existing;
   }
 
   async function ensureHub(name, tx) {
-    const existing = app.vault.getAbstractFileByPath(hubPath(name));
+    const path = hubPath(name);
+    const existing = app.vault.getAbstractFileByPath(path);
     if (categoryMutationBusy && !tx) return existing;
-    if (!existing) return writeHub(name, tx);
-    const content = await app.vault.read(existing);
-    if (!content.includes(HUB_MARK) || !content.includes(HUB_START) || !content.includes(HUB_END)) {
+    if (!existing) {
+      verifiedHubs.delete(path);
       return writeHub(name, tx);
     }
+    const stamp = existing.stat && typeof existing.stat.mtime === "number" ? existing.stat.mtime : null;
+    if (!tx && stamp !== null && verifiedHubs.get(path) === stamp) return existing;
+    const content = await app.vault.read(existing);
+    if (!content.includes(HUB_MARK) || !content.includes(HUB_START) || !content.includes(HUB_END)) {
+      verifiedHubs.delete(path);
+      return writeHub(name, tx);
+    }
+    if (stamp !== null) verifiedHubs.set(path, stamp);
     return existing;
   }
 
@@ -1605,12 +1751,16 @@
     flushPendingTimestamps,
     display,
     excerpt,
+    cachedPreview,
     cachedExcerpt,
     clearCache,
     firstImage,
     resolveImage,
     el,
     link,
+    getViewStore,
+    leafKey,
+    buildDiaryRow,
     splitPath,
     joinPath,
     canonicalName,

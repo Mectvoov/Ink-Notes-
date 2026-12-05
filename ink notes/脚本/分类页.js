@@ -3,7 +3,7 @@
  * 复用 ink notes/脚本/moji-core.js；预览标题优先显示正文摘要，无正文时回退显示分类。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 10) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -41,59 +41,19 @@
   }
 
   const BATCH = 40;
-  const entries = [];
+  const datedPages = [];
   for (const page of pages) {
     const day = M.date(M.pageDate(page));
-    if (!day) continue;
-
-    const category = M.canonicalName(page.category) || M.HOLE;
-    const file = app.vault.getAbstractFileByPath(page.file.path);
-    let raw = "";
-    let summary = "";
-    if (file) {
-      try {
-        raw = await app.vault.cachedRead(file);
-      } catch (err) {
-        raw = "";
-      }
-      summary = await M.cachedExcerpt(file);
-    }
-
-    const row = make("div", "mj-index-entry");
-    row.dataset.category = category;
-
-    const dateBlock = make("div", "mj-index-date");
-    dateBlock.appendChild(make("strong", "", day.toFormat("dd")));
-    dateBlock.appendChild(make("span", "mj-index-time", M.formatTime(page.time)));
-    dateBlock.appendChild(make("span", "mj-index-weekday", M.weekdayShort(day)));
-
-    const copy = make("div", "mj-index-copy");
-    copy.appendChild(M.link(page.file.path, summary || M.categoryLabel(category) || M.HOLE, "mj-index-link"));
-
-    const meta = make("div", "mj-index-meta");
-    meta.appendChild(make("span", "", M.categoryLabel(category) || M.HOLE));
-    if (page.mood) meta.appendChild(make("span", "", String(page.mood)));
-    if (page.weather) meta.appendChild(make("span", "", String(page.weather)));
-    copy.appendChild(meta);
-
-    row.appendChild(dateBlock);
-    row.appendChild(copy);
-
-    const imagePath = M.firstImage(raw);
-    const imageFile = imagePath ? M.resolveImage(imagePath) : null;
-    if (imageFile) {
-      const thumbnail = make("img", "mj-index-thumb");
-      thumbnail.src = app.vault.getResourcePath(imageFile);
-      thumbnail.alt = "";
-      row.classList.add("has-thumb");
-      row.appendChild(thumbnail);
-    }
-
-    row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
-    row.addEventListener("contextmenu", event => M.showPageMenu(event, page, categoryList));
-
-    entries.push({ row, month: M.chineseMonth(day) });
+    if (day) datedPages.push({ page, day });
   }
+  const previews = await Promise.all(datedPages.map(({ page }) => {
+    const file = app.vault.getAbstractFileByPath(page.file.path);
+    return M.cachedPreview(file);
+  }));
+  const entries = datedPages.map(({ page, day }, i) => {
+    const built = M.buildDiaryRow(page, day, previews[i], { categories: categoryList });
+    return { row: built.row, month: M.chineseMonth(day) };
+  });
 
   const listRegion = make("div", "mj-index-list");
   const footRegion = make("div", "mj-index-foot", "\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0");
