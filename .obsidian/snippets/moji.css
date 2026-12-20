@@ -2026,3 +2026,280 @@ body.theme-dark {
     min-height: 40px;
   }
 }
+
+/* 首页 · 水墨题头与按月分组的日记列表 */
+.mj-moji-home {
+  --mj-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  --mj-group: color-mix(in srgb, var(--mj-paper) 96%, var(--mj-ink));
+  --mj-row: var(--mj-paper);
+  --mj-vermilion: #a33b2e;
+  --mj-date-width: clamp(60px, 17%, 76px);
+}
+.theme-dark .mj-moji-home {
+  --mj-group: var(--mj-paper);
+  --mj-row: color-mix(in srgb, var(--mj-paper) 93%, var(--mj-ink));
+  --mj-vermilion: #ec9281;
+}
+.mj-moji-home .mj-moji-header {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 14px max(16px, calc((100% - 680px) / 2)) 16px;
+  border-bottom: 0;
+  background: linear-gradient(165deg, color-mix(in srgb, #c5a56e 11%, var(--mj-paper)), var(--mj-paper));
+}
+.mj-moji-home .mj-moji-header::before,
+.mj-moji-home .mj-moji-header::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  mask-image: linear-gradient(90deg, transparent 32%, #0002 59%, #000 93%);
+}
+.mj-moji-home .mj-moji-header::before {
+  background: var(--mj-art-mountains) right bottom / min(92%, 820px) auto no-repeat;
+}
+.mj-moji-home .mj-moji-header::after {
+  background: var(--mj-art-bamboo) right bottom / min(46%, 315px) auto no-repeat;
+  transform: scaleX(-1);
+  opacity: .72;
+}
+
+/* 同一网格内并排留出操作区，长引文仍可使用完整宽度。 */
+.mj-moji-home .mj-moji-topbar,
+.mj-moji-home .mj-moji-calendar { grid-area: 1 / 1; }
+.mj-moji-home .mj-moji-topbar {
+  align-self: start;
+  z-index: 1;
+  pointer-events: none;
+}
+.mj-moji-home .mj-moji-icon-btn {
+  pointer-events: auto;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--mj-ink);
+  background: color-mix(in srgb, var(--mj-paper) 82%, transparent);
+  box-shadow: 0 1px 4px var(--mj-line), inset 0 0 0 1px var(--mj-card-border);
+  touch-action: manipulation;
+}
+.mj-moji-home .mj-moji-compose-btn {
+  background: #a44032;
+  color: #fff9ef;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 3px #a44032, inset 0 0 0 4px #ffffff50;
+}
+.mj-moji-home .mj-moji-menu-btn.is-open {
+  background: var(--mj-ink);
+  color: var(--mj-paper);
+}
+.mj-moji-home .mj-moji-day {
+  font: 300 50px/1.04 var(--mj-ui);
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+  margin: 0 48px;
+}
+.mj-moji-home .mj-moji-subdate {
+  font: 500 14px/1.45 var(--mj-ui);
+  letter-spacing: .03em;
+  margin-top: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mj-moji-home .mj-moji-hairline {
+  margin: 9px auto 8px;
+  width: 68px;
+  background: linear-gradient(90deg, transparent, var(--mj-vermilion), transparent);
+}
+.mj-moji-home .mj-moji-quote {
+  width: 86%;
+  overflow-wrap: anywhere;
+}
+.mj-moji-home .mj-moji-quote-text {
+  font-size: 15px;
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.65;
+}
+.mj-moji-home .mj-moji-quote-by {
+  margin-top: 3px;
+  text-align: center;
+  font: 400 13px/1.45 var(--mj-ui);
+  letter-spacing: .01em;
+}
+.mj-moji-home .mj-moji-feed {
+  background: var(--mj-group);
+  padding: 14px max(16px, calc((100% - 680px) / 2)) calc(32px + env(safe-area-inset-bottom, 0px));
+}
+.mj-moji-home .mj-moji-month {
+  justify-content: flex-start;
+  font: 600 15px/1.4 var(--mj-ui);
+  letter-spacing: .02em;
+  color: var(--mj-ink-soft);
+  margin: 24px 6px 9px;
+  gap: 8px;
+}
+.mj-moji-home .mj-moji-month::before {
+  content: "";
+  background: var(--mj-vermilion);
+  width: 4px;
+  height: 14px;
+  border-radius: 2px;
+  opacity: 1;
+}
+.mj-moji-home .mj-moji-month::after,
+.mj-moji-home .mj-moji-card-date::after { content: none; }
+
+/* 相邻日记共用一个圆角分组，翻页和筛选后自动重算边角。 */
+.mj-moji-home .mj-moji-card.mj-index-entry {
+  grid-template-columns: var(--mj-date-width) minmax(0, 1fr);
+  background: var(--mj-row);
+  margin: 0;
+  border: 0;
+  border-radius: 17px;
+  box-shadow: none;
+  min-height: 88px;
+  transition: background-color 140ms ease-out;
+}
+.mj-moji-home .mj-moji-card.mj-index-entry.has-thumb {
+  grid-template-columns: var(--mj-date-width) minmax(0, 1fr) 68px;
+}
+.mj-moji-home .mj-moji-card + .mj-moji-card.mj-index-entry {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+.mj-moji-home .mj-moji-card:has(+ .mj-moji-card) {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+.mj-moji-home .mj-moji-card + .mj-moji-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto calc(var(--mj-date-width) + 4px);
+  height: 1px;
+  background: var(--mj-line);
+  pointer-events: none;
+}
+.mj-moji-home .mj-moji-card-date {
+  font-family: var(--mj-ui);
+  padding: 12px 4px;
+}
+.mj-moji-home .mj-moji-card-day {
+  font: 500 24px/1.1 var(--mj-ui);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
+}
+.mj-moji-home .mj-moji-card-weekday,
+.mj-moji-home .mj-moji-card-time {
+  margin-top: 2px;
+  font: 400 12px/1.35 var(--mj-ui);
+  color: var(--mj-muted);
+  font-variant-numeric: tabular-nums;
+}
+.mj-moji-home .mj-moji-card-body { padding: 14px 16px 14px 4px; }
+.mj-moji-home a.mj-moji-card-text {
+  font: 400 max(16px, 1em)/1.55 var(--mj-ui);
+  letter-spacing: normal;
+  color: var(--mj-ink);
+  overflow-wrap: anywhere;
+}
+.mj-moji-home .mj-moji-card-thumb {
+  width: 54px;
+  height: 54px;
+  margin-right: 14px;
+  border-radius: 11px;
+}
+.mj-moji-home .mj-moji-card:focus-within {
+  outline: 2px solid var(--mj-vermilion);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mj-moji-home .mj-moji-icon-btn:hover { filter: brightness(.93); }
+  .mj-moji-home .mj-moji-card.mj-index-entry:hover {
+    background: color-mix(in srgb, var(--mj-ink) 4%, var(--mj-row));
+  }
+}
+.mj-moji-home .mj-moji-card.mj-index-entry:active {
+  background: color-mix(in srgb, var(--mj-ink) 9%, var(--mj-row));
+  transition: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mj-moji-home .mj-moji-icon-btn:active { transform: scale(.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mj-moji-home .mj-moji-icon-btn,
+  .mj-moji-home .mj-moji-card.mj-index-entry { transition: none; }
+}
+
+/* 浏览抽屉：搜索、分类和日期筛选沿用列表的边距和触控尺寸。 */
+.mj-moji-home .mj-moji-drawer {
+  padding: 10px max(16px, calc((100% - 680px) / 2)) 12px;
+  font-family: var(--mj-ui);
+  border-block: 1px solid var(--mj-line);
+}
+.mj-moji-home .mj-moji-drawer-top { margin-bottom: 8px; }
+.mj-moji-home .mj-home-stats { gap: 4px 12px; }
+.mj-moji-home .mj-home-stat strong {
+  font: 600 15px/1.3 var(--mj-ui);
+  font-variant-numeric: tabular-nums;
+}
+.mj-moji-home .mj-filter-search-row {
+  flex: 1 1 280px;
+  min-width: 0;
+  max-width: 100%;
+}
+.mj-moji-home .mj-filter-search-row input.mj-filter-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  padding-inline: 13px;
+  background: var(--mj-group);
+  border: 1px solid transparent;
+  border-radius: 13px;
+  box-shadow: none;
+  font: 400 16px/1.35 var(--mj-ui);
+}
+.mj-moji-home .mj-filter-search-row input.mj-filter-search:focus {
+  border-color: var(--mj-vermilion);
+}
+.mj-moji-home .mj-moji-drawer :is(.mj-small-action, .mj-filter-chip, .mj-filter-scope-btn, .mj-browse-month, .mj-browse-pill, .mj-action),
+.mj-moji-home .mj-moji-active-actions .mj-small-action {
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 12px;
+  font-family: var(--mj-ui);
+  touch-action: manipulation;
+}
+.mj-moji-home .mj-moji-drawer .mj-moji-drawer-close {
+  color: var(--mj-vermilion);
+  font-size: 14px;
+  font-weight: 500;
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+}
+.mj-moji-home .mj-moji-drawer .mj-filter-chip {
+  font-size: 14px;
+  padding-inline: 12px;
+  border-radius: 22px;
+}
+.mj-moji-home .mj-moji-drawer .mj-browse-month { font-size: 16px; }
+.mj-moji-home .mj-moji-drawer .mj-browse-pill.is-active,
+.mj-moji-home .mj-moji-drawer .mj-filter-chip.is-active {
+  background: var(--mj-ink);
+  border-color: var(--mj-ink);
+  color: var(--mj-paper);
+}
+.mj-moji-home .mj-filter-chip.is-active .mj-filter-count { color: inherit; }
+.mj-moji-home .mj-moji-drawer-foot {
+  border-top-style: solid;
+  margin-top: 14px;
+  padding-top: 12px;
+}
+.mj-moji-home .mj-moji-active-bar {
+  border: 0;
+  border-radius: 15px;
+  background: var(--mj-row);
+}
