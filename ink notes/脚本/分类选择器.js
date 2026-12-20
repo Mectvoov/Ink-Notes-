@@ -6,7 +6,7 @@
  *       补建分类 hub 页与目录。「＋ 新建分类」建在当前所进层级下。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 18) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -300,25 +300,25 @@
     const rect = current.getBoundingClientRect();
     const margin = 12;
     const gap = 6;
-    const viewport = window.visualViewport;
-    const viewportTop = viewport ? viewport.offsetTop : 0;
-    const viewportHeight = viewport ? viewport.height : window.innerHeight;
-    const viewportWidth = viewport ? viewport.width : window.innerWidth;
-    const compact = M.isCompactViewport();
+    const vp = M.visibleViewport();
+    const compact = M.isCompactViewport(vp);
     panel.classList.toggle("is-mobile-sheet", compact);
-    const bottom = viewportTop + viewportHeight - margin;
-    const maxHeight = Math.max(0, Math.min(compact ? 420 : 340, viewportHeight - margin * 2));
+    const maxWidth = Math.max(0, vp.width - 2 * margin);
+    const maxHeight = Math.max(0, Math.min(compact ? 420 : 340, vp.height - 2 * margin));
+    panel.style.maxWidth = maxWidth + "px";
     panel.style.maxHeight = maxHeight + "px";
-    const width = panel.offsetWidth || Math.min(268, viewportWidth - margin * 2);
+    const width = panel.offsetWidth || Math.min(compact ? 400 : 268, maxWidth);
     const height = Math.min(panel.offsetHeight, maxHeight);
     const left = compact
-      ? Math.max(margin, Math.round((viewportWidth - width) / 2))
-      : Math.max(margin, Math.min(rect.left, viewportWidth - width - margin));
+      ? vp.left + (vp.width - width) / 2
+      : Math.max(vp.left + margin, Math.min(rect.left, vp.left + vp.width - width - margin));
+    const bottom = vp.top + vp.height - margin;
     let top = rect.bottom + gap;
     if (top + height > bottom) {
       const above = rect.top - gap - height;
-      top = above >= viewportTop + margin ? above : Math.max(viewportTop + margin, bottom - height);
+      top = above >= vp.top + margin ? above : bottom - height;
     }
+    top = Math.max(vp.top + margin, top);
     panel.style.left = left + "px";
     panel.style.top = top + "px";
   }
@@ -494,7 +494,7 @@
   newToggle.addEventListener("click", showAdd);
   undoButton.addEventListener("click", async () => {
     const info = M.categoryUndoInfo();
-    if (busy || !info.available || !window.confirm("撤销上次归入「" + M.categoryLabel(info.target) + "」的 " + info.count + " 篇日记？只恢复分类，不覆盖正文。")) return;
+    if (busy || !M.confirmCategoryUndo(info)) return;
     closePanel(); busy = true; current.disabled = true; paintUndo();
     try {
       const result = await M.undoLastCategoryChange();

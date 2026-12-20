@@ -5,7 +5,7 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  const VERSION = 13;
+  const VERSION = 18;
   if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
@@ -338,6 +338,93 @@
     });
   }
 
+  // 只认本次创建的文件对象；绝不按日期或空白内容扫描已有日记。
+  const blankCreates = new WeakMap();
+  const drafts = new Map();
+
+  function forgetDraft(file) {
+    blankCreates.delete(file);
+    const draft = drafts.get(file);
+    if (draft?.timer != null) cancelTimer(draft.timer);
+    drafts.delete(file);
+  }
+
+  function trackDraft(file, raw, initializing = false) {
+    if (!isDiaryFile(file)) return;
+    forgetDraft(file);
+    drafts.set(file, {
+      path: file.path, raw, initializing, seen: app.workspace.getActiveFile?.() === file,
+      stamp: file.stat?.mtime, timer: null
+    });
+  }
+
+  function expectDiaryTemplate(file, head) {
+    const created = blankCreates.get(file);
+    if (!created || Date.now() - created > 30000 || file.stat?.size !== 0) return;
+    const tail = FENCE + 'dataviewjs\ndv.view("' + PICKER_VIEW + '")\n' + FENCE + "\n\n\n";
+    trackDraft(file, head + tail, true);
+  }
+
+  function untouchedAfterLeave(file, draft) {
+    if (drafts.get(file) !== draft || draft.initializing || !draft.seen ||
+        file.path !== draft.path || file.stat?.mtime !== draft.stamp ||
+        app.vault.getAbstractFileByPath(draft.path) !== file ||
+        autoTimeInFlight.has(draft.path) || autoTimeTimers.has(draft.path) ||
+        autoTimeSuppress.has(draft.path) || categoryMutationBusy) return false;
+    const active = app.workspace.getActiveFile();
+    if (active === file || active?.path === draft.path) return false;
+    const views = app.workspace.getLeavesOfType("markdown").filter(l => l.view.file?.path === draft.path);
+    if (!views.length) return true;
+    // 焦点暂时离开编辑器、分屏仍在显示、编辑区存在未保存内容时均保留。
+    if (!active || views.length !== 1 || views[0].isDeferred) return false;
+    const view = views[0].view;
+    if (view.file !== file || view.getViewData?.() !== draft.raw) return false;
+    return view.getMode?.() === "preview" || view.editor?.getValue?.() === draft.raw;
+  }
+
+  async function discardUntouched(file, draft) {
+    try {
+      if (!untouchedAfterLeave(file, draft)) return;
+      const raw = await app.vault.read(file);
+      if (raw !== draft.raw || !untouchedAfterLeave(file, draft)) return;
+      const option = app.vault.getConfig?.("trashOption");
+      if (!["local", "system"].includes(option) || !app.vault.trash) return;
+      await app.vault.trash(file, option === "system");
+      excerptCache.delete(draft.path);
+      notify("未编辑的新日记已移至回收站");
+    } catch {
+      // 文件、编辑器或回收站状态不确定时不再重试，更不永久删除。
+    } finally {
+      if (drafts.get(file) === draft) forgetDraft(file);
+    }
+  }
+
+  function checkDrafts() {
+    if (!drafts.size) return;
+    const active = app.workspace.getActiveFile?.();
+    for (const [file, draft] of drafts) {
+      if (active === file) {
+        if (draft.timer != null) forgetDraft(file);
+        else draft.seen = true;
+      } else if (draft.seen && !draft.initializing && draft.timer == null) {
+        draft.timer = scheduleTimer(() => discardUntouched(file, draft), 1200);
+      }
+    }
+  }
+
+  function onDiaryModify(file) {
+    const draft = drafts.get(file);
+    if (draft?.initializing) {
+      // 仅第一次模板落盘可成为基线，后续任意写入都会永久取消本次清理。
+      draft.initializing = false;
+      draft.stamp = file.stat?.mtime;
+      checkDrafts();
+      return;
+    }
+    forgetDraft(file);
+    scheduleDiaryTimestamp(file);
+  }
+
   function setupAutoTimestampWatcher() {
     if (typeof window.__MOJI_MTIME_CLEANUP__ === "function") {
       try { window.__MOJI_MTIME_CLEANUP__(); } catch (err) { /* 忽略旧监听清理异常 */ }
@@ -345,14 +432,32 @@
     }
     if (!app || !app.vault || typeof app.vault.on !== "function") return;
 
-    const vaultRef = app.vault.on("modify", file => scheduleDiaryTimestamp(file));
-    const leafRef = app.workspace && typeof app.workspace.on === "function"
-      ? app.workspace.on("active-leaf-change", () => flushPendingTimestamps())
-      : null;
+    const refs = [];
+    function listen(source, event, handler) {
+      if (source?.on) refs.push([source, source.on(event, handler)]);
+    }
+    listen(app.vault, "create", file => {
+      if (app.workspace?.layoutReady !== false && file.stat?.size === 0 && isDiaryFile(file)) {
+        blankCreates.set(file, Date.now());
+      }
+    });
+    listen(app.vault, "modify", onDiaryModify);
+    listen(app.vault, "rename", forgetDraft);
+    listen(app.vault, "delete", forgetDraft);
+    listen(app.workspace, "editor-change", (editor, info) => {
+      const file = info?.file || app.workspace.getActiveFile?.();
+      if (file) forgetDraft(file);
+    });
+    listen(app.workspace, "active-leaf-change", () => {
+      flushPendingTimestamps();
+      checkDrafts();
+    });
+    listen(app.workspace, "file-open", checkDrafts);
+    listen(app.workspace, "layout-change", checkDrafts);
 
     window.__MOJI_MTIME_CLEANUP__ = () => {
-      if (vaultRef && typeof app.vault.offref === "function") app.vault.offref(vaultRef);
-      if (leafRef && app.workspace && typeof app.workspace.offref === "function") app.workspace.offref(leafRef);
+      for (const [source, ref] of refs) if (ref) source.offref?.(ref);
+      for (const file of drafts.keys()) forgetDraft(file);
       Array.from(autoTimeTimers.values()).forEach(entry => cancelTimer(entry.id));
       autoTimeTimers.clear();
     };
@@ -367,33 +472,53 @@
     return String(value);
   }
 
-  function excerpt(raw, limit) {
-    const max = limit || 30;
+  const RE_FM = /^---[\s\S]*?---\s*/;
+  const RE_ENTRY_META = /<div class="mj-entry-meta">[\s\S]*?<\/div>/g;
+  const RE_COMMENT = /%%[\s\S]*?%%/g;
+  const RE_WIKI_IMG = /!\[\[[^\]]+\]\]/g;
+  const RE_MD_IMG = /!\[[^\]]*\]\([^)]+\)/g;
+  const RE_CALLOUT = /^>\s*\[![^\]]+\]\s*$/gm;
+  const RE_QUOTE = /^>\s?/gm;
+  const RE_EMPTY_BULLET = /^-\s*$/gm;
+  const RE_HR = /^[-*_]{3,}\s*$/gm;
+  const RE_HEADING_PREFIX = /^#{1,6}\s+/gm;
+  const RE_DEFAULT_HEADING = /^#{1,6}\s+今日记录\s*$/gm;
+  const RE_SPACES = /\s+/g;
+
+  function cleanBodyText(raw) {
     const body = String(raw || "")
       .replace(FENCE_BLOCK, " ")
-      .replace(/^---[\s\S]*?---\s*/, "")
-      .replace(/<div class="mj-entry-meta">[\s\S]*?<\/div>/g, "")
-      .replace(/%%[\s\S]*?%%/g, "")
-      .replace(/!\[\[[^\]]+\]\]/g, "")
-      .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
-      .replace(/^>\s*\[![^\]]+\]\s*$/gm, "")
-      .replace(/^>\s?/gm, "")
-      .replace(/^-\s*$/gm, "")
-      .replace(/^[-*_]{3,}\s*$/gm, "");
+      .replace(RE_FM, "")
+      .replace(RE_ENTRY_META, "")
+      .replace(RE_COMMENT, "")
+      .replace(RE_WIKI_IMG, "")
+      .replace(RE_MD_IMG, "")
+      .replace(RE_CALLOUT, "")
+      .replace(RE_QUOTE, "")
+      .replace(RE_EMPTY_BULLET, "")
+      .replace(RE_HR, "");
 
     const clean = source => source
-      .replace(/^#{1,6}\s+/gm, "")
-      .replace(/\s+/g, " ")
+      .replace(RE_HEADING_PREFIX, "")
+      .replace(RE_SPACES, " ")
       .trim();
 
     /* 正文区包含实际内容或自定义标题时优先展示，仅剩默认「今日记录」时也优先展示正文区文本 */
-    const withoutDefaultHeading = clean(body.replace(/^#{1,6}\s+今日记录\s*$/gm, ""));
-    const text = withoutDefaultHeading || clean(body);
-    return text.length > max ? text.slice(0, max - 1) + "\u2026" : text;
+    return clean(body.replace(RE_DEFAULT_HEADING, "")) || clean(body);
+  }
+
+  function truncateText(text, limit) {
+    const max = limit || 30;
+    return text.length > max ? text.slice(0, max - 1) + "…" : text;
+  }
+
+  function excerpt(raw, limit) {
+    return truncateText(cleanBodyText(raw), limit);
   }
 
   const excerptCache = new Map();
   const verifiedHubs = new Map();
+  const imageCache = new Map();
 
   function isMobile() {
     if (app && typeof app.isMobile === "boolean") return app.isMobile;
@@ -401,12 +526,19 @@
       && (document.body.classList.contains("is-mobile") || document.body.classList.contains("is-phone")));
   }
 
-  function isCompactViewport() {
-    if (isMobile()) return true;
-    const width = typeof window !== "undefined"
-      ? ((window.visualViewport && window.visualViewport.width) || window.innerWidth || 0)
-      : 0;
-    return width > 0 && width <= 600;
+  // 弹层以可见视口为准：软键盘、缩放和平移不会改变布局视口的宽高。
+  function visibleViewport() {
+    const vv = window.visualViewport;
+    const width = vv?.width || window.innerWidth || document.documentElement?.clientWidth || 0;
+    const height = vv?.height || window.innerHeight || document.documentElement?.clientHeight || 0;
+    const left = vv?.offsetLeft || 0;
+    const top = vv?.offsetTop || 0;
+    const bottomInset = Math.max(0, (window.innerHeight || height) - top - height);
+    return { width, height, left, top, bottomInset };
+  }
+
+  function isCompactViewport(viewport = visibleViewport()) {
+    return isMobile() || (viewport.width > 0 && viewport.width <= 600);
   }
 
   function notify(message) {
@@ -423,24 +555,40 @@
     }
   }
 
-  async function cachedPreview(file) {
-    if (!file) return { summary: "", longSummary: "", imagePath: "" };
-    const stamp = file.stat && typeof file.stat.mtime === "number" ? file.stat.mtime : 0;
+  const emptyPreview = () => ({ summary: "", longSummary: "", imagePath: "" });
+
+  function previewHit(file) {
     const hit = excerptCache.get(file.path);
-    if (hit && hit.stamp === stamp) {
-      return { summary: hit.summary, longSummary: hit.longSummary, imagePath: hit.imagePath };
+    return hit && hit.stamp === (file.stat?.mtime ?? 0) ? hit : null;
+  }
+
+  async function cachedPreview(file) {
+    if (!file) return emptyPreview();
+    const path = file.path;
+    let hit = previewHit(file);
+    if (!hit) {
+      // 同一版本共享在途读取。失效时直接移除记录，旧请求不会回填新缓存。
+      hit = { stamp: file.stat?.mtime ?? 0 };
+      excerptCache.set(path, hit);
+      hit.pending = (async () => {
+        let raw;
+        try {
+          raw = await app.vault.cachedRead(file);
+        } catch {
+          if (excerptCache.get(path) === hit) excerptCache.delete(path);
+          return emptyPreview();
+        }
+        const cleaned = cleanBodyText(raw);
+        hit.value = {
+          summary: truncateText(cleaned, 30),
+          longSummary: truncateText(cleaned, 72),
+          imagePath: firstImage(raw)
+        };
+        hit.pending = null;
+        return hit.value;
+      })();
     }
-    let raw = "";
-    try {
-      raw = await app.vault.cachedRead(file);
-    } catch (err) {
-      raw = "";
-    }
-    const summary = excerpt(raw);
-    const longSummary = excerpt(raw, 72);
-    const imagePath = firstImage(raw);
-    excerptCache.set(file.path, { stamp, summary, longSummary, imagePath });
-    return { summary, longSummary, imagePath };
+    return { ...(hit.value || await hit.pending) };
   }
 
   /* 移动端限制并发读盘，避免数百篇日记同时打开文件造成卡顿 */
@@ -450,17 +598,10 @@
     const pending = [];
     for (let i = 0; i < list.length; i += 1) {
       const file = list[i];
-      if (!file) {
-        output[i] = { summary: "", longSummary: "", imagePath: "" };
-        continue;
-      }
-      const stamp = file.stat && typeof file.stat.mtime === "number" ? file.stat.mtime : 0;
-      const hit = excerptCache.get(file.path);
-      if (hit && hit.stamp === stamp) {
-        output[i] = { summary: hit.summary, longSummary: hit.longSummary, imagePath: hit.imagePath };
-      } else {
-        pending.push(i);
-      }
+      const hit = file && previewHit(file);
+      if (!file) output[i] = emptyPreview();
+      else if (hit?.value) output[i] = { ...hit.value };
+      else pending.push(i);
     }
     if (!pending.length) return output;
     const limit = Math.max(1, Math.min(pending.length, Number(concurrency) || (isMobile() ? 10 : 24)));
@@ -484,6 +625,7 @@
   function clearCache() {
     excerptCache.clear();
     verifiedHubs.clear();
+    imageCache.clear();
   }
 
   function firstImage(raw) {
@@ -495,16 +637,26 @@
 
   function resolveImage(imagePath) {
     if (!imagePath) return null;
+    const cached = imageCache.get(imagePath);
+    if (cached && app.vault && app.vault.getAbstractFileByPath(cached.path) === cached) return cached;
     const byCache = app.metadataCache && typeof app.metadataCache.getFirstLinkpathDest === "function"
       ? app.metadataCache.getFirstLinkpathDest(imagePath, "")
       : null;
-    if (byCache) return byCache;
+    if (byCache) {
+      imageCache.set(imagePath, byCache);
+      return byCache;
+    }
     const byPath = app.vault && typeof app.vault.getAbstractFileByPath === "function"
       ? app.vault.getAbstractFileByPath(imagePath)
       : null;
-    if (byPath) return byPath;
+    if (byPath) {
+      imageCache.set(imagePath, byPath);
+      return byPath;
+    }
     const files = app.vault && typeof app.vault.getFiles === "function" ? app.vault.getFiles() : [];
-    return files.find(file => file.path.endsWith("/" + imagePath) || file.name === imagePath) || null;
+    const found = files.find(file => file.path.endsWith("/" + imagePath) || file.name === imagePath) || null;
+    if (found) imageCache.set(imagePath, found);
+    return found;
   }
 
   /* ---------- DOM 与视图状态 ---------- */
@@ -521,6 +673,49 @@
     node.href = path;
     node.dataset.href = path;
     return node;
+  }
+
+  // 三个日记视图共享分页边界。仅渲染本页并延续上一页的月份分组。
+  function createDiaryPager(region, {
+    pageSize = 40, monthClass = "mj-index-month", row = entry => entry.row, onMore
+  } = {}) {
+    let pool = [];
+    let shown = 0;
+    const button = el("button", "mj-load-more");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      append(pageSize);
+      onMore?.();
+    });
+
+    function append(count) {
+      button.remove();
+      const fragment = region.ownerDocument.createDocumentFragment();
+      const end = Math.min(pool.length, shown + count);
+      for (; shown < end; shown++) {
+        const entry = pool[shown];
+        if (!shown || entry.month !== pool[shown - 1].month) {
+          fragment.appendChild(el("div", monthClass, entry.month));
+        }
+        fragment.appendChild(row(entry));
+      }
+      if (shown < pool.length) {
+        button.textContent = "展开更多日记（还有 " + (pool.length - shown) + " 篇）";
+        fragment.appendChild(button);
+      }
+      region.appendChild(fragment);
+    }
+
+    return {
+      button,
+      get shown() { return shown; },
+      render(entries, limit = pageSize) {
+        pool = entries;
+        shown = 0;
+        region.replaceChildren();
+        append(limit);
+      }
+    };
   }
 
   function getViewStore() {
@@ -731,6 +926,18 @@
   function leafOf(value) {
     const parts = splitPath(value);
     return parts.length ? parts[parts.length - 1] : "";
+  }
+
+  function existingCategory(nodeMap, name, fallback = null) {
+    for (let path = canonicalName(name); path; path = parentOf(path)) {
+      if (nodeMap.has(path)) return path;
+    }
+    return fallback;
+  }
+
+  function searchCategoryNodes(nodes, query) {
+    const key = categorySearchKey(query);
+    return key ? nodes.filter(node => categorySearchKey(node.name).includes(key)) : [];
   }
 
   function categoryLabel(value) {
@@ -978,6 +1185,10 @@
     }
   }
 
+  function confirmCategoryUndo(info) {
+    return info.available && window.confirm("撤销上次归入「" + categoryLabel(info.target) + "」的 " + info.count + " 篇日记？只恢复分类，不覆盖正文。");
+  }
+
   function categoryUndoInfo() {
     const record = categoryState.undo;
     return { available: !!record, count: record ? record.changes.length : 0, target: record ? record.target : "" };
@@ -1016,6 +1227,9 @@
       Object.keys(store.home).forEach(key => {
         const item = store.home[key];
         if (!item) return;
+        if (Array.isArray(item.expanded)) {
+          item.expanded = [...new Set(item.expanded.map(remap).filter(Boolean))];
+        }
         if (item.category && isUnder(item.category, from)) {
           const nextCategory = remap(item.category);
           if (nextCategory) item.category = nextCategory;
@@ -1031,8 +1245,8 @@
     }
   }
 
-  async function trashCategoryFile(file) {
-    if (app.fileManager.trashFile) return app.fileManager.trashFile(file);
+  async function moveToTrash(file) {
+    if (app.fileManager?.trashFile) return app.fileManager.trashFile(file);
     if (app.vault.trash) return app.vault.trash(file, true);
     throw new Error("无法使用回收站，已停止删除");
   }
@@ -1066,7 +1280,7 @@
           if (current !== file || (current.children && current.children.length)) {
             throw new Error("新增路径已有其他内容，未回收：" + file.path);
           }
-          await trashCategoryFile(file);
+          await moveToTrash(file);
         });
       },
       async move(file, path) {
@@ -1213,7 +1427,7 @@
       const folder = app.vault.getAbstractFileByPath(path);
       if (!folder || !folder.children || folder.children.length) return;
       try {
-        await trashCategoryFile(folder);
+        await moveToTrash(folder);
       } catch (err) {
         return;
       }
@@ -1450,7 +1664,7 @@
         const hub = app.vault.getAbstractFileByPath(hubPath(item));
         if (hub) {
           await tx.remember(hub);
-          await trashCategoryFile(hub);
+          await moveToTrash(hub);
         }
       }
       await saveCategories(current.filter(item => !isUnder(item, target)), tx);
@@ -1470,11 +1684,11 @@
     const label = page.file.name;
     if (!window.confirm("\u5220\u9664\u201c" + label + "\u201d\uff1f")) return false;
     try {
-      if (app.fileManager.trashFile) await app.fileManager.trashFile(file);
-      else await app.vault.delete(file, true);
+      await moveToTrash(file);
       excerptCache.delete(file.path);
       return true;
     } catch (err) {
+      notify("日记未删除：" + errorText(err));
       return false;
     }
   }
@@ -1500,7 +1714,7 @@
     }
   }
 
-  function showPageMenu(event, page, list) {
+  function showPageMenu(event, page, list, initialMode) {
     event.preventDefault();
     event.stopPropagation();
     closeMenu();
@@ -1531,44 +1745,55 @@
     const current = canonicalName(page && page.category) || HOLE;
     const anchorX = Number(event && event.clientX) || 12;
     const anchorY = Number(event && event.clientY) || 12;
-    const sheetMode = isCompactViewport();
-    const menu = el("div", sheetMode ? "mj-context-menu is-sheet" : "mj-context-menu");
+    const menu = el("div", "mj-context-menu");
     menu.setAttribute("role", "menu");
     menu.addEventListener("click", clickEvent => clickEvent.stopPropagation());
 
-    let backdrop = null;
-    if (sheetMode) {
-      backdrop = el("div", "mj-sheet-backdrop");
-      backdrop.addEventListener("click", clickEvent => {
-        clickEvent.preventDefault();
-        clickEvent.stopPropagation();
-        closeMenu();
-      });
-    }
+    // 切换横竖屏时只调整定位和遮罩，不重建菜单、搜索框或层级。
+    const backdrop = el("div", "mj-sheet-backdrop");
+    backdrop.addEventListener("click", clickEvent => {
+      clickEvent.preventDefault();
+      clickEvent.stopPropagation();
+      closeMenu();
+    });
 
-    let mode = "root";
+    let mode = initialMode === "category" ? "category" : "root";
     let browse = "";
     let searchValue = "";
 
     function reposition() {
-      const vv = window.visualViewport;
-      const vpHeight = vv ? vv.height : window.innerHeight;
-      const vpWidth = vv ? vv.width : window.innerWidth;
-      const vpTop = vv ? vv.offsetTop : 0;
-      if (sheetMode) {
-        const keyboardInset = Math.max(0, window.innerHeight - (vpTop + vpHeight));
-        menu.style.left = "";
+      const vp = visibleViewport();
+      const sheet = isCompactViewport(vp);
+      const margin = 12;
+      menu.classList.toggle("is-sheet", sheet);
+      if (sheet) {
+        if (!backdrop.parentNode) {
+          document.body.insertBefore(backdrop, menu);
+          activeMenuBackdrop = backdrop;
+        }
+        const width = Math.min(540, vp.width);
+        menu.style.width = width + "px";
+        menu.style.maxWidth = width + "px";
+        menu.style.left = vp.left + (vp.width - width) / 2 + "px";
         menu.style.top = "";
-        menu.style.bottom = keyboardInset + "px";
-        menu.style.maxHeight = Math.max(180, Math.floor(vpHeight * 0.72)) + "px";
+        menu.style.bottom = vp.bottomInset + "px";
+        menu.style.maxHeight = Math.max(0, Math.min(vp.height - margin, Math.max(180, Math.floor(vp.height * .72)))) + "px";
         return;
       }
+      if (backdrop.parentNode) {
+        backdrop.remove();
+        activeMenuBackdrop = null;
+      }
+      menu.style.bottom = "";
+      menu.style.width = "";
+      menu.style.maxWidth = "";
+      menu.style.maxHeight = Math.max(0, vp.height - margin * 2) + "px";
       const width = menu.offsetWidth || 196;
       const height = menu.offsetHeight || 120;
-      const maxX = Math.max(12, vpWidth - width - 12);
-      const maxY = Math.max(vpTop + 12, vpTop + vpHeight - height - 12);
-      menu.style.left = Math.max(12, Math.min(anchorX, maxX)) + "px";
-      menu.style.top = Math.max(vpTop + 12, Math.min(anchorY, maxY)) + "px";
+      const maxX = vp.left + vp.width - width - margin;
+      const maxY = vp.top + vp.height - height - margin;
+      menu.style.left = Math.max(vp.left + margin, Math.min(anchorX, maxX)) + "px";
+      menu.style.top = Math.max(vp.top + margin, Math.min(anchorY, maxY)) + "px";
     }
 
     async function moveTo(path) {
@@ -1612,8 +1837,7 @@
         clickEvent.preventDefault();
         clickEvent.stopPropagation();
         closeMenu();
-        await deleteDiary(page);
-        refresh();
+        if (await deleteDiary(page)) refresh();
       });
       menu.appendChild(remove);
 
@@ -1787,13 +2011,10 @@
       if (keepSearchFocus && searchInput && !isMobile()) searchInput.focus();
     }
 
-    if (backdrop) {
-      document.body.appendChild(backdrop);
-      activeMenuBackdrop = backdrop;
-    }
     document.body.appendChild(menu);
     activeMenu = menu;
-    renderRoot();
+    if (mode === "category") renderCategories();
+    else renderRoot();
 
     const onOutside = outsideEvent => {
       if (!menu.contains(outsideEvent.target)) closeMenu();
@@ -1901,10 +2122,19 @@
       target = folder + "/" + stamp + "-" + suffix + ".md";
       suffix += 1;
     }
-    const file = await app.vault.create(target, diaryText(now));
+    const raw = diaryText(now);
+    const file = await app.vault.create(target, raw);
+    trackDraft(file, raw);
     const leaf = isMobile() ? app.workspace.getLeaf(false) : app.workspace.getLeaf("tab");
-    await leaf.openFile(file);
-    return file;
+    try {
+      await leaf.openFile(file);
+      checkDrafts();
+      if (!drafts.get(file)?.seen) forgetDraft(file);
+      return file;
+    } catch (error) {
+      forgetDraft(file);
+      throw error;
+    }
   }
 
   const api = {
@@ -1942,6 +2172,7 @@
     flushPendingTimestamps,
     isMobile,
     isCompactViewport,
+    visibleViewport,
     notify,
     display,
     excerpt,
@@ -1953,6 +2184,10 @@
     resolveImage,
     el,
     link,
+    createDiaryPager,
+    existingCategory,
+    searchCategoryNodes,
+    confirmCategoryUndo,
     getViewStore,
     leafKey,
     buildDiaryRow,
@@ -1997,6 +2232,7 @@
     refresh,
     allPages,
     diaryText,
+    expectDiaryTemplate,
     createDiary
   };
 

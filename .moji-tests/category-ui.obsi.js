@@ -80,6 +80,283 @@
     };
   }
 
+  await test("日记模板：与首页创建一致，校验文件名并处理跨年周次", async () => {
+    const f = await fixture();
+    try {
+      const template = await app.vault.adapter.read("ink notes/模板/日记模板.md");
+      const [, code, tail] = template.match(/^<%\*([\s\S]*?)_%>\s*([\s\S]*)$/);
+      const render = new Function("tp", "window", "let tR = '';\n" + code + "\nreturn tR;");
+      const fixed = window.moment("2026-12-20T16:09:35");
+      const moment = (...args) => args.length ? window.moment(...args) : fixed.clone();
+      const build = title => render({file: {title}, date: {now: format => fixed.format(format)}}, {moment}) + tail;
+      const dt = app.plugins.plugins.dataview.api.luxon.DateTime;
+      for (const [name, expected] of [
+        ["2026-12-20-160935-2", "2026-12-20T16:09:35"],
+        ["2021-01-01-000000", "2021-01-01T00:00:00"],
+        ["2024-02-29", "2024-02-29T16:09:35"],
+        ["2026-02-30", "2026-12-20T16:09:35"],
+        ["2026-11-05-256100", "2026-11-05T16:09:35"],
+        ["2026-11-05-2359599", "2026-11-05T16:09:35"],
+        ["2026-11-05-235959", "2026-11-05T23:59:59"],
+        ["随笔", "2026-12-20T16:09:35"]
+      ]) {
+        assert(build(name).trimEnd() === f.M.diaryText(dt.fromISO(expected)).trimEnd(), "模板输出不一致：" + name);
+      }
+    } finally { f.cleanup(); }
+  });
+
+  await test("分类菜单：旋转、键盘遮挡和可视区域偏移不丢失子级", async () => {
+    const f = await fixture();
+    try {
+      const vv = f.win.visualViewport;
+      Object.assign(vv, { width: 960, height: 600, offsetLeft: 70, offsetTop: 35 });
+      f.win.innerWidth = 1100;
+      f.M.showPageMenu({ preventDefault() {}, stopPropagation() {}, clientX: 1, clientY: 1 },
+        { category: "工作/AI" }, ["工作","工作/AI","生活"], "category");
+      await tick();
+      const menu = f.doc.querySelector(".mj-context-menu");
+      menu.querySelector('[data-enter="工作"]').click();
+      assert(parseFloat(menu.style.left) >= 82, "横向缩放后菜单超出左边界");
+      Object.assign(vv, { width: 360, height: 148, offsetLeft: 5, offsetTop: 100 });
+      const resize = () => [...f.vListeners.get("resize")].forEach(fn => fn({type:"resize"}));
+      resize();
+      assert(menu.classList.contains("is-sheet") && f.doc.querySelector(".mj-sheet-backdrop"), "转到窄屏后未切为抽屉");
+      assert(parseFloat(menu.style.maxHeight) <= 148 && parseFloat(menu.style.bottom) === 596, "键盘遮挡菜单");
+      assert(menu.querySelector('[data-category="工作/AI"].is-current'), "旋转时丢失当前层级");
+      Object.assign(vv, { width: 950, height: 500, offsetLeft: 0, offsetTop: 0 });
+      resize();
+      assert(!menu.classList.contains("is-sheet") && !f.doc.querySelector(".mj-sheet-backdrop"), "切回桌面仍有遮罩");
+    } finally { f.M.closeMenu(); f.cleanup(); }
+  });
+
+  await test("分类选择器：夹紧到缩放后的横向和纵向可视范围", async () => {
+    const f = await fixture();
+    try {
+      Object.assign(f.win.visualViewport, { width: 220, height: 160, offsetLeft: 90, offsetTop: 55 });
+      const v = await f.picker();
+      v.host.querySelector(".mj-picker-current").click();
+      const panel = f.doc.querySelector(".mj-picker-panel");
+      assert(parseFloat(panel.style.left) >= 102 && parseFloat(panel.style.top) >= 67, "面板位于可见区域外");
+      assert(parseFloat(panel.style.maxWidth) <= 196 && parseFloat(panel.style.maxHeight) <= 136, "面板未随可视区域缩小");
+    } finally { f.cleanup(); }
+  });
+
+  await test("独立分栏：索引、批量整理和分类页按笔记宽度排版", async () => {
+    const { f } = await indexFixture();
+    const frame = document.createElement("div");
+    frame.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;height:1px;overflow:hidden";
+    document.body.appendChild(frame);
+    try {
+      const index = await f.index();
+      index.host.querySelector(".mj-bulk-toggle").click();
+      const hub = await f.hub({category:"工作"});
+      for (const view of [index, hub]) {
+        const clone = view.host.cloneNode(true);
+        frame.replaceChildren(clone);
+        const row = clone.querySelector(".mj-index-entry");
+        row.style.contentVisibility = "visible";
+        row.classList.add("has-thumb");
+        const image = document.createElement("img");
+        image.className = "mj-index-thumb";
+        row.appendChild(image);
+        for (const width of [320, 390, 520, 768, 1024]) {
+          frame.style.width = width + "px";
+          assert(clone.scrollWidth <= width + 1, "分栏横向溢出：" + width);
+          if (width <= 520) assert(image.offsetWidth <= 56, "窄分栏使用桌面缩略图：" + width);
+          if (width >= 768) assert(image.offsetWidth >= 64, "宽分栏未恢复桌面缩略图");
+        }
+      }
+    } finally { frame.remove(); f.cleanup(); }
+  });
+
+  await test("分页跨月：同月不重复，重新筛选时重置页码", async () => {
+    const f = await fixture();
+    try {
+      const list = f.doc.createElement("div");
+      let count = 0;
+      const pager = f.M.createDiaryPager(list, { pageSize: 2, onMore: () => count++ });
+      const rows = ["十二月", "十二月", "十二月", "十一月"].map(month => ({month, row: f.doc.createElement("article")}));
+      pager.render(rows);
+      assert(pager.shown === 2 && list.querySelector(".mj-load-more"), "第一页数量异常");
+      list.querySelector(".mj-load-more").click();
+      assert(pager.shown === 4 && count === 1 && list.querySelectorAll(".mj-index-month").length === 2, "翻页后月份重复或状态错误");
+      pager.render(rows.slice(3));
+      assert(pager.shown === 1 && !list.querySelector(".mj-load-more") && list.textContent === "十一月", "筛选后旧页残留");
+    } finally { f.cleanup(); }
+  });
+
+  await test("本地存储不可用时仍可显示同日摘录", async () => {
+    const f = await fixture();
+    try {
+      f.M.date = () => ({ weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : "2026-11-20", minus() { return this; } });
+      f.mock.loadLocalStorage = f.mock.saveLocalStorage = () => { throw new Error("storage unavailable"); };
+      const note = { path: "随笔.md", basename: "随笔" };
+      f.mock.vault.getMarkdownFiles = () => [note];
+      f.mock.vault.cachedRead = async () => "依旧可读。";
+      const first = await f.home();
+      assert(first.host.querySelector(".mj-quote-source")?.title === note.path, "存储异常导致主页加载失败");
+      f.mock.vault.getAbstractFileByPath = path => path === note.path ? note : null;
+      f.mock.vault.getMarkdownFiles = () => { throw new Error("同日不应重复扫描文件列表"); };
+      assert((await f.home()).host.querySelector(".mj-quote-source")?.title === note.path, "当日来源未复用");
+    } finally { f.cleanup(); }
+  });
+
+  await test("首页从全库正文抽取摘录，跳过系统页，筛选不更换来源", async () => {
+    const f = await fixture();
+    try {
+      f.M.date = () => ({ weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : "2026-11-20", minus() { return this; } });
+      const note = { path: "读书/海边.md", basename: "海边" };
+      f.mock.vault.getMarkdownFiles = () => [note, {path:"ink notes/首页.md"}, {path:"ink notes/模板/日记.md"}, {path:"ink notes/分类/旅行.md"}, {path:"空白.md"}];
+      f.mock.vault.cachedRead = async file => file === note ? "沿海散步。第二句话。" : file.path === "空白.md" ? "" : "不应出现。";
+      const { host } = await f.home();
+      const text = host.querySelector(".mj-moji-quote-text");
+      assert(text?.textContent === "沿海散步。" && host.querySelector(".mj-quote-source")?.textContent === "海边", "未显示笔记摘录与来源");
+      host.querySelector(".mj-all-diaries").click();
+      assert(host.querySelector(".mj-moji-quote-text") === text, "筛选刷新了摘录");
+      f.mock.vault.getMarkdownFiles = () => [{path:"空白.md"}];
+      assert(!(await f.home()).host.querySelector(".mj-moji-quote"), "无正文时未隐藏摘录");
+    } finally { f.cleanup(); }
+  });
+
+  await test("每日摘录跨重载保持，换日后换来源，删除后回退", async () => {
+    const f = await fixture();
+    try {
+      let day = "2026-11-20", stored, refreshes = 0;
+      f.M.date = () => ({ weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? day.slice(0, 7) : day, minus() { return this; } });
+      f.M.refresh = () => { refreshes++; };
+      f.mock.loadLocalStorage = () => stored;
+      f.mock.saveLocalStorage = (key, value) => { stored = value; };
+      const notes = ["甲","乙"].map(basename => ({ basename, path: basename+".md" }));
+      f.mock.vault.getMarkdownFiles = () => notes;
+      f.mock.vault.cachedRead = async file => file.basename + "的正文。";
+      const v = await f.home();
+      const first = stored.path;
+      assert(Object.keys(stored).length === 2 && stored.day === day, "只应保存日期和路径");
+      v.unload();
+      delete f.M.getViewStore().dailyPassage;
+      const reopened = await f.home();
+      assert(reopened.host.querySelector(".mj-quote-source").title === first, "同日重载改变来源");
+      day = "2026-11-21";
+      f.doc.dispatchEvent(new Event("visibilitychange"));
+      assert(refreshes === 1, "换日恢复时应只刷新一次");
+      reopened.unload();
+      const next = await f.home();
+      assert(stored.day === day && stored.path !== first, "换日未更换来源");
+      next.unload();
+      f.mock.vault.getMarkdownFiles = () => notes.filter(n => n.path === first);
+      await f.home();
+      assert(stored.path === first, "来源被删除后未重新选取");
+    } finally { f.cleanup(); }
+  });
+
+  await test("首页窄屏、平板及桌面：内容不溢出，旋转不打断分类编辑", async () => {
+    const {f, pages} = await indexFixture();
+    const frame = document.createElement("div");
+    frame.style.cssText = "position:fixed;top:0;left:0;height:1px;visibility:hidden;pointer-events:none;overflow:hidden";
+    document.body.appendChild(frame);
+    try {
+      let resize;
+      f.win.ResizeObserver = class {
+        constructor(cb) { resize = width => cb([{contentRect:{width}}]); }
+        observe() {}
+        disconnect() {}
+      };
+      f.M.allPages = () => pages.slice(0, 2);
+      f.M.date = v => ({weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : (v === "today" ? "2026-11-20" : "2026-11-28"), minus() {return this;}});
+      const {host} = await f.home();
+      frame.appendChild(host);
+      const q = sel => host.querySelector(sel);
+      const drawer = q(".mj-moji-drawer");
+      for (const w of [320, 375, 430, 600, 759, 760, 834, 1024, 1366]) {
+        frame.style.width = w + "px";
+        resize(w);
+        if (drawer.hidden) q(".mj-moji-menu-btn").click();
+        if (q(".mj-day-grid").hidden) q(".mj-open-calendar").click();
+        assert(host.scrollWidth <= w + 1 && drawer.scrollWidth <= drawer.clientWidth + 1, "导航横向溢出：" + w);
+        if (w < 760) q(".mj-moji-drawer-close").click();
+      }
+      q(".mj-create-category").click();
+      const input = q(".mj-category-add input");
+      input.value = "旅行手札";
+      frame.style.width = "320px";
+      resize(320);
+      assert(!drawer.hidden && input.value === "旅行手札", "收窄分栏后编辑被隐藏");
+      assert(drawer.scrollWidth <= drawer.clientWidth + 1, "分类管理横向溢出");
+    } finally { frame.remove(); f.cleanup(); }
+  });
+
+  await test("宽屏：展开、四层筛选、分支管理与切回窄屏", async () => {
+    const f = await fixture();
+    try {
+      let resize, stopped = false;
+      f.win.ResizeObserver = class {
+        constructor(cb) { resize = width => cb([{ contentRect: { width } }]); }
+        observe() {}
+        disconnect() { stopped = true; }
+      };
+      f.M.date = () => ({ weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : "2026-11-20", minus() { return this; } });
+      const v = await f.home();
+      const q = sel => v.host.querySelector(sel);
+      resize(940);
+      assert(!q(".mj-moji-drawer").hidden, "桌面未展开侧栏");
+      for (const path of ["甲", "甲/乙", "甲/乙/丙"]) q('[data-branch="' + path + '"]').click();
+      q('.mj-filter-chip[data-category="甲/乙/丙/丁"]').click();
+      assert(q('.mj-filter-chip.is-active')?.dataset.category === "甲/乙/丙/丁", "末级选中态丢失");
+      assert(!q(".mj-moji-active-children"), "桌面不应重复展示子级");
+      q('[data-manage="甲/乙/丙/丁"]').click();
+      assert(!q(".mj-home-manage").hidden && q(".mj-category-manage-actions .is-danger"), "管理未直达分类");
+      q(".mj-home-manage-close").click();
+      q('[data-manage="工作"]').click();
+      assert(v.host.querySelectorAll(".mj-category-manage-item").length === 1, "操作菜单混入同名前缀分类");
+      q(".mj-home-manage-close").click();
+      q('[data-branch="甲"]').click();
+      assert(!q('[data-branch="甲/乙"]'), "未折叠分支");
+      resize(380);
+      assert(q(".mj-moji-drawer").hidden, "窄屏应恢复抽屉");
+      v.unload();
+      assert(stopped, "观察器未释放");
+    } finally { f.cleanup(); }
+  });
+
+  await test("日历按日筛选、清除及分类快捷入口", async () => {
+    const f = await fixture();
+    try {
+      f.M.date = v => ({ weekday: 5, toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : fmt === "dd" ? "20" : (v && v !== "today" ? v : "2026-11-20"), minus() { return this; } });
+      const sample = ["2026-11-10","2026-11-15"].map((date,i) => ({date, category:"工作/AI", file:{name:"随笔"+i,path:"entry"+i+".md"}}));
+      f.M.allPages = () => sample;
+      f.M.resolveImage = () => null;
+      let undone = 0;
+      f.M.categoryUndoInfo = () => ({available: !undone, target: "工作/AI", count: 2});
+      f.M.undoLastCategoryChange = async () => { undone++; };
+      let opened = "";
+      f.mock.vault.getConfig = () => "local";
+      f.mock.commands = { executeCommandById: id => { opened = id; return true; } };
+      const v = await f.home(), q = sel => v.host.querySelector(sel);
+      q(".mj-moji-menu-btn").click();
+      q(".mj-open-calendar").click();
+      q('[data-day="2026-11-10"]').click();
+      assert(v.host.querySelectorAll(".mj-moji-card").length === 1, "日期筛选未生效");
+      q(".mj-card-category").click();
+      await tick();
+      const picker = f.doc.querySelector(".mj-context-menu.is-category-view");
+      assert(picker && !picker.querySelector('[data-action="delete"]'), "未直达移动分类");
+      picker.querySelector('[data-enter="工作"]').click();
+      assert(picker.querySelector('[data-category="工作/AI"].is-current'), "没有标出当前分类");
+      f.doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      q(".mj-moji-menu-btn").click();
+      q(".mj-open-trash").click();
+      assert(opened === "workspace:show-trash", "本地回收站入口错误");
+      f.win.confirm = () => false;
+      q(".mj-undo-move").click(); await tick();
+      assert(!undone, "取消仍然撤销了归类");
+      f.win.confirm = () => true;
+      q(".mj-undo-move").click(); await tick();
+      assert(undone === 1 && q(".mj-undo-move").hidden, "没有撤销或未更新入口");
+      q(".mj-all-diaries").click();
+      assert(v.host.querySelectorAll(".mj-moji-card").length === 2, "全部日记未恢复");
+    } finally { f.cleanup(); }
+  });
+
   await test("选择器匹配带空格的完整路径", async () => {
     const f = await fixture();
     try {

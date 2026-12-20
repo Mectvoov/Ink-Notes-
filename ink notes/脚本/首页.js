@@ -1,11 +1,11 @@
 /* 墨记 · 浏览优先首页
  * 用法（ink notes/首页.md 内唯一一行）：dv.view("ink notes/脚本/首页")
  * 全部共用逻辑来自 ink notes/脚本/moji-core.js。
- * 视觉以墨记极简日历题头与素白卡片流为核心，默认纯浏览；
- * 左上角一键落笔，右上角菜单按需展开分类浏览、统一检索、月份/含图筛选与分类管理。
+ * 默认纯浏览：极简日历题头与素白卡片流，卡片 DOM 惰性按需构建并批量挂载；
+ * 右上角菜单按需展开统计、统一检索、逐级分类浏览、月份/含图筛选与分类管理，左上角一键落笔。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 18) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -14,7 +14,7 @@
   }
   const M = window.__MOJI_CORE__;
   if (!M) {
-    dv.paragraph("\u26a0\ufe0f \u58a8\u8bb0\uff1a\u627e\u4e0d\u5230 ink notes/\u811a\u672c/moji-core.js\uff0c\u9996\u9875\u65e0\u6cd5\u6e32\u67d3\u3002");
+    dv.paragraph("⚠️ 墨记：找不到 ink notes/脚本/moji-core.js，首页无法渲染。");
     return;
   }
 
@@ -36,12 +36,8 @@
   }
 
   const BATCH = 40;
-  const ALL = "\u5168\u90e8";
-  const MONTHS_CN = [
-    "\u4e00\u6708", "\u4e8c\u6708", "\u4e09\u6708", "\u56db\u6708", "\u4e94\u6708", "\u516d\u6708",
-    "\u4e03\u6708", "\u516b\u6708", "\u4e5d\u6708", "\u5341\u6708", "\u5341\u4e00\u6708", "\u5341\u4e8c\u6708"
-  ];
-
+  const ALL = "全部";
+  const MONTHS_CN = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
   const pages = M.allPages();
   const todayDate = M.date("today");
   const today = M.isoDate(todayDate);
@@ -52,12 +48,17 @@
   const todayDayText = Number.isFinite(todayDayNum) && todayDayNum > 0
     ? String(todayDayNum)
     : todayDate.toFormat("d");
-  const todayMonthText = MONTHS_CN[todayMonthNum - 1] || (todayMonthNum + "\u6708");
+  const todayMonthText = MONTHS_CN[todayMonthNum - 1] || (todayMonthNum + "月");
   const todayWeekdayShort = M.weekdayShort(todayDate);
   const todayMonthDay = today.slice(5, 10);
 
-  const dateSet = new Set(pages.map(M.pageDate));
-  const monthEntryCount = pages.filter(page => M.pageDate(page).startsWith(monthPrefix)).length;
+  const dateSet = new Set();
+  let monthEntryCount = 0;
+  for (const page of pages) {
+    const d = M.pageDate(page);
+    dateSet.add(d);
+    if (d.startsWith(monthPrefix)) monthEntryCount += 1;
+  }
 
   let streak = 0;
   let cursor = todayDate;
@@ -67,7 +68,7 @@
     cursor = cursor.minus({ days: 1 });
   }
 
-  /* ---------- 并发预读摘要与构建卡片条目 ---------- */
+  /* ---------- 有限并发预读摘要，卡片 DOM 延迟至渲染批次按需创建 ---------- */
 
   let currentPages = pages;
   let categoryList = M.categories(currentPages);
@@ -80,26 +81,25 @@
     if (day) datedPages.push({ page, day });
   }
 
-  const previews = await M.loadPreviews(datedPages.map(({ page }) => app.vault.getAbstractFileByPath(page.file.path)));
+  const previews = await M.loadPreviews(
+    datedPages.map(({ page }) => app.vault.getAbstractFileByPath(page.file.path))
+  );
 
   function shortTime(value) {
     const full = M.formatTime(value);
     return full.length >= 5 ? full.slice(0, 5) : full;
   }
 
-  function buildHomeCard(page, day, preview) {
-    const category = M.canonicalName(page && page.category) || M.HOLE;
-    const label = M.categoryLabel(category) || M.HOLE;
-    const summary = preview && (preview.longSummary || preview.summary) ? (preview.longSummary || preview.summary) : "";
-    const imagePath = preview && preview.imagePath ? preview.imagePath : "";
-
+  function ensureCard(entry) {
+    if (entry.row) return entry.row;
+    const { page, day, category, label, summary, imagePath } = entry;
     const card = make("article", "mj-moji-card mj-index-entry");
     card.dataset.category = category;
 
     const dateCol = make("div", "mj-moji-card-date");
     const dayStr = day && typeof day.toFormat === "function"
       ? day.toFormat("dd")
-      : (M.pageDate(page).slice(8, 10) || "--");
+      : (entry.date.slice(8, 10) || "--");
     dateCol.appendChild(make("strong", "mj-moji-card-day", dayStr));
     dateCol.appendChild(make("span", "mj-moji-card-weekday", M.weekdayShort(day)));
     dateCol.appendChild(make("span", "mj-moji-card-time", shortTime(page.time)));
@@ -107,6 +107,14 @@
     const bodyCol = make("div", "mj-moji-card-body");
     const textLink = M.link(page.file.path, summary || label, "mj-index-link mj-moji-card-text");
     bodyCol.appendChild(textLink);
+    const tag = action("mj-card-category", label, event => {
+      event.stopPropagation();
+      event.preventDefault();
+      M.showPageMenu(event, page, categoryList, "category");
+    });
+    tag.title = "更改分类：" + label;
+    tag.setAttribute("aria-label", tag.title);
+    bodyCol.appendChild(tag);
 
     card.append(dateCol, bodyCol);
 
@@ -124,8 +132,8 @@
     const tooltipParts = [label];
     if (page.mood) tooltipParts.push(String(page.mood));
     if (page.weather) tooltipParts.push(String(page.weather));
-    tooltipParts.push("\u53f3\u952e\u6216\u957f\u6309\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664");
-    card.title = tooltipParts.join(" \u00b7 ");
+    tooltipParts.push("右键或长按移动分类或删除");
+    card.title = tooltipParts.join(" · ");
 
     M.bindPageMenu(card, page, { getCategories: () => categoryList });
 
@@ -138,87 +146,76 @@
       textLink.click();
     });
 
-    return { card, category, label, summary, hasImage: !!imagePath || !!imageFile };
+    entry.row = card;
+    return card;
   }
 
   const entries = [];
   const counts = new Map();
   datedPages.forEach(({ page, day }, i) => {
     const preview = previews[i] || { summary: "", longSummary: "", imagePath: "" };
-    const built = buildHomeCard(page, day, preview);
+    const category = M.canonicalName(page && page.category) || M.HOLE;
+    const label = M.categoryLabel(category) || M.HOLE;
+    const summary = preview.longSummary || preview.summary || "";
+    const imagePath = preview.imagePath || "";
     const dateStr = M.pageDate(page);
-    const monthKey = dateStr.slice(0, 7);
     const searchText = [
-      built.summary,
-      built.category,
-      built.label,
+      summary,
+      category,
+      label,
       dateStr,
       page.mood ? String(page.mood) : "",
       page.weather ? String(page.weather) : "",
       page.file && page.file.name ? page.file.name : ""
     ].join(" ").toLocaleLowerCase();
 
-    counts.set(built.category, (counts.get(built.category) || 0) + 1);
+    counts.set(category, (counts.get(category) || 0) + 1);
     entries.push({
-      row: built.card,
+      row: null,
       page,
       day,
       date: dateStr,
-      monthKey,
+      monthKey: dateStr.slice(0, 7),
       month: M.chineseMonth(day),
-      category: built.category,
-      categoryKey: M.categorySearchKey(built.category),
-      summary: built.summary,
-      label: built.label,
-      hasImage: built.hasImage,
+      category,
+      categoryKey: M.categorySearchKey(category),
+      summary,
+      label,
+      imagePath,
+      hasImage: !!imagePath,
       searchText
     });
   });
 
   function formatMonthOption(key) {
     const parts = String(key || "").split("-");
-    if (parts.length !== 2) return key;
-    return parts[0] + "\u5e74" + Number(parts[1]) + "\u6708";
-  }
-
-  function resolveSavedCategory(name) {
-    let current = M.canonicalName(name);
-    while (current) {
-      if (categoryMap.has(current)) return current;
-      current = M.parentOf(current);
-    }
-    return null;
-  }
-
-  function resolveSavedBrowse(name) {
-    let current = M.canonicalName(name);
-    while (current) {
-      if (categoryMap.has(current)) return current;
-      current = M.parentOf(current);
-    }
-    return "";
+    return parts.length === 2 ? parts[0] + "年" + Number(parts[1]) + "月" : key;
   }
 
   const savedHome = viewStore.home[homeStateKey];
+  let wide = false;
+  let activeDay = savedHome?.day && dateSet.has(savedHome.day) ? savedHome.day : "";
+  const expanded = new Set((savedHome?.expanded || []).filter(name => categoryMap.has(name)));
   let activeCategory = null;
   let ownOnly = false;
   let activeMonth = "";
   let photosOnly = false;
-  let shown = 0;
-  let lastMonth = "";
-  let moreButton = null;
+  let activeScope = entries;
+  let activePool = entries;
 
   let drawerOpen = !!(savedHome && savedHome.drawerOpen);
   let manageOpen = !!(savedHome && savedHome.manageOpen);
-  let browse = resolveSavedBrowse(savedHome && savedHome.browse);
+  let manageRendered = false;
+  let browse = M.existingCategory(categoryMap, savedHome && savedHome.browse, "");
   let editingCategory = null;
+  let managedTarget = "";
   let focusNew = false;
   let categoryError = "";
   let categoryBusy = false;
 
   if (savedHome && typeof savedHome === "object") {
     const savedCategory = M.canonicalName(savedHome.category);
-    activeCategory = resolveSavedCategory(savedCategory);
+    activeCategory = M.existingCategory(categoryMap, savedCategory, null);
     const activeNode = activeCategory ? categoryMap.get(activeCategory) : null;
     ownOnly = !!(savedHome.ownOnly && activeCategory && activeCategory === savedCategory && activeNode && activeNode.children.length);
     activeMonth = typeof savedHome.month === "string" ? savedHome.month : "";
@@ -229,15 +226,17 @@
     : BATCH;
 
   function saveHomeState() {
+    const shown = pager.shown;
     const liveKey = resolveLeafKey();
     if (liveKey !== "default") homeStateKey = liveKey;
-    const isDefault = !activeCategory && !ownOnly && !activeMonth && !photosOnly
+    const isDefault = !activeDay && !expanded.size && !activeCategory && !ownOnly && !activeMonth && !photosOnly
       && shown <= BATCH && !drawerOpen && !manageOpen && !browse;
     if (isDefault) {
       delete viewStore.home[homeStateKey];
       return;
     }
     viewStore.home[homeStateKey] = {
+      day: activeDay, expanded: [...expanded],
       category: activeCategory,
       ownOnly,
       month: activeMonth,
@@ -249,22 +248,21 @@
     };
   }
 
-  /* ---------- 素白题头：左上落笔、居中大日期与一言、右上菜单 ---------- */
+  /* ---------- 素白题头：左上菜单、居中大日期与一言、右上落笔 ---------- */
 
   const header = make("header", "mj-moji-header");
-
   const topbar = make("div", "mj-moji-topbar");
 
   const menuButton = make("button", "mj-moji-icon-btn mj-moji-menu-btn");
   menuButton.type = "button";
-  menuButton.title = "\u6d4f\u89c8\u4e0e\u5206\u7c7b\u83dc\u5355";
-  menuButton.setAttribute("aria-label", "\u6253\u5f00\u6d4f\u89c8\u4e0e\u5206\u7c7b\u83dc\u5355");
+  menuButton.title = "浏览与分类菜单";
+  menuButton.setAttribute("aria-label", "打开浏览与分类菜单");
   menuButton.setAttribute("aria-expanded", String(drawerOpen));
   menuButton.innerHTML =
     '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">'
     + '<line x1="3.5" y1="6.5" x2="20.5" y2="6.5" />'
-    + '<line x1="7.5" y1="12" x2="20.5" y2="12" />'
-    + '<line x1="12" y1="17.5" x2="20.5" y2="17.5" />'
+    + '<line x1="3.5" y1="12" x2="15.5" y2="12" />'
+    + '<line x1="3.5" y1="17.5" x2="11.5" y2="17.5" />'
     + "</svg>";
   const menuDot = make("span", "mj-moji-menu-dot");
   menuDot.hidden = true;
@@ -272,11 +270,11 @@
 
   const composeButton = make("button", "mj-moji-icon-btn mj-moji-compose-btn");
   composeButton.type = "button";
-  composeButton.title = "\u521b\u5efa\u65e5\u8bb0";
-  composeButton.setAttribute("aria-label", "\u521b\u5efa\u65e5\u8bb0");
+  composeButton.title = "创建日记";
+  composeButton.setAttribute("aria-label", "创建日记");
   composeButton.innerHTML =
-    '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-    + '<path d="M16.4 3.9a2.1 2.1 0 0 1 3 3L9.6 16.7 5.8 17.8l1.1-3.8L16.4 3.9z" />'
+    '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    + '<path d="M16.5 3.6a2 2 0 0 1 2.9 2.9L9.6 16.3 5.8 17.4l1.1-3.8L16.5 3.6z" />'
     + '<line x1="4" y1="20.5" x2="20" y2="20.5" />'
     + "</svg>";
   composeButton.addEventListener("click", async () => {
@@ -305,42 +303,113 @@
     make("span", "mj-moji-subdate-sep", "|"),
     make("span", "", todayWeekdayShort)
   );
-  const hairline = make("div", "mj-moji-hairline");
-  const quoteBox = make("div", "mj-moji-quote");
-  quoteBox.appendChild(make("p", "mj-moji-quote-text", "\u628a\u4eca\u5929\u7559\u5728\u7eb8\u4e0a\u3002"));
-  const quoteMeta = (dateSet.has(today) ? "\u4eca\u65e5\u5df2\u8bb0 \u00b7 " : "") + "\u58a8\u8bb0 \u00b7 \u5171 " + pages.length + " \u7bc7";
-  quoteBox.appendChild(make("div", "mj-moji-quote-by", quoteMeta));
+  calendarBlock.append(bigDay, subDate);
 
-  calendarBlock.append(bigDay, subDate, hairline, quoteBox);
+  // 只保存本库当天的来源路径，不持久化摘录或日记正文。
+  const passageKey = "ink-notes:daily-passage:v1";
+  function savedPassage() {
+    try {
+      return app.loadLocalStorage?.(passageKey) ?? viewStore.dailyPassage;
+    } catch {
+      return viewStore.dailyPassage;
+    }
+  }
+
+  async function dailyPassage() {
+    const saved = savedPassage();
+    const excluded = new Set([currentPath, "ink notes/首页.md", "ink notes/分类配置.md", "ink notes/日记索引.md"]);
+    const eligible = file => file?.path?.endsWith(".md") && !excluded.has(file.path)
+      && !/^ink notes\/(分类|模板|脚本)\//.test(file.path);
+    async function readPassage(file) {
+      const { longSummary } = await M.cachedPreview(file);
+      const text = longSummary
+        .replace(/\[\[(?:[^\]|]+\|)?([^\]]+)\]\]/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/[*~`]/g, "").trim();
+      if (!text || text === "今日记录" || !/[\p{L}\p{N}]/u.test(text)) return null;
+      const first = text.match(/^.+?[。！？!?](?:[”」』])?/u)?.[0] || text;
+      const chars = Array.from(first);
+      return { file, text: chars.length > 42 ? chars.slice(0, 41).join("") + "…" : first };
+    }
+    // 已选来源走路径直查，不在每次 Dataview 重绘时重新扫描整个库。
+    if (saved?.day === today && typeof saved.path === "string") {
+      const source = app.vault.getAbstractFileByPath(saved.path);
+      if (eligible(source)) {
+        const current = await readPassage(source);
+        if (current) return current;
+      }
+    }
+    const pool = (app.vault.getMarkdownFiles?.() || []).filter(eligible);
+    const prior = pool.findIndex(file => file.path === saved?.path);
+    const previous = prior >= 0 ? pool.splice(prior, 1)[0] : null;
+    if (previous && saved.day === today) {
+      const current = await readPassage(previous);
+      if (current) return current;
+    }
+    // 随机抽取，只有其他笔记都不可用时才沿用前一天的来源。
+    let pick = null;
+    while (!pick && pool.length) {
+      const index = Math.floor(Math.random() * pool.length);
+      const file = pool[index];
+      pool[index] = pool[pool.length - 1];
+      pool.pop();
+      pick = await readPassage(file);
+    }
+    if (!pick && previous && saved.day !== today) pick = await readPassage(previous);
+    if (pick) {
+      // 同时打开多个首页时，优先采用先完成抽取的标签页的结果。
+      const latest = savedPassage();
+      if (latest?.day === today && latest.path !== saved?.path && latest.path !== pick.file.path) {
+        const file = app.vault.getAbstractFileByPath(latest.path);
+        if (eligible(file)) pick = await readPassage(file) || pick;
+      }
+      const record = { day: today, path: pick.file.path };
+      viewStore.dailyPassage = record;
+      try { app.saveLocalStorage?.(passageKey, record); }
+      catch { /* 本地存储不可写时，保留本次会话的选择。 */ }
+    }
+    return pick;
+  }
+
+  const passage = await dailyPassage();
+  if (passage) {
+    const quoteBox = make("div", "mj-moji-quote");
+    const credit = make("div", "mj-moji-quote-by");
+    const source = M.link(passage.file.path, passage.file.basename, "mj-quote-source");
+    source.title = passage.file.path;
+    credit.appendChild(source);
+    quoteBox.append(make("p", "mj-moji-quote-text", passage.text), credit);
+    calendarBlock.append(make("div", "mj-moji-hairline"), quoteBox);
+  }
   header.append(topbar, calendarBlock);
   container.appendChild(header);
 
-  /* ---------- 按需抽屉：统计、检索、分类浏览、筛选与工具 ---------- */
+  /* ---------- 按需抽屉：统计、检索、分类浏览、筛选与分类管理 ---------- */
 
   const drawer = make("section", "mj-moji-drawer");
-  drawer.setAttribute("aria-label", "\u6d4f\u89c8\u4e0e\u5206\u7c7b\u83dc\u5355");
+  drawer.setAttribute("aria-label", "浏览与分类菜单");
   drawer.hidden = !drawerOpen;
 
   const drawerTop = make("div", "mj-moji-drawer-top");
   const drawerStats = make("div", "mj-home-stats");
-  drawerStats.setAttribute("aria-label", "\u65e5\u8bb0\u7edf\u8ba1");
+  drawerStats.setAttribute("aria-label", "日记统计");
   [
-    ["\u7d2f\u8ba1", String(pages.length), "\u7bc7"],
-    ["\u672c\u6708", String(monthEntryCount), "\u7bc7"],
-    ["\u8fde\u7eed", String(streak), "\u5929"]
+    ["累计", String(pages.length), "篇"],
+    ["本月", String(monthEntryCount), "篇"],
+    ["连续", String(streak), "天"]
   ].forEach(([prefix, value, unit]) => {
     const item = make("span", "mj-home-stat");
     item.append(prefix + " ", make("strong", "", value), " " + unit);
     drawerStats.appendChild(item);
   });
-  const drawerClose = make("button", "mj-small-action mj-moji-drawer-close", "\u6536\u8d77");
+  const drawerClose = make("button", "mj-small-action mj-moji-drawer-close", "收起");
   drawerClose.type = "button";
   drawerTop.append(drawerStats, drawerClose);
 
   const filterBar = make("div", "mj-index-filter");
   const filterTop = make("div", "mj-filter-top");
   const filterHead = make("div", "mj-filter-head");
-  filterHead.appendChild(make("span", "mj-filter-label", "\u5206\u7c7b\u6d4f\u89c8"));
+  filterHead.appendChild(make("span", "mj-filter-label", "分类浏览"));
   const filterStatus = make("span", "mj-filter-status");
   filterStatus.setAttribute("role", "status");
   filterHead.appendChild(filterStatus);
@@ -350,11 +419,11 @@
   browseSearch.type = "search";
   browseSearch.setAttribute("inputmode", "search");
   browseSearch.setAttribute("enterkeyhint", "search");
-  browseSearch.placeholder = "\u641c\u7d22\u65e5\u8bb0\u6b63\u6587\u3001\u65e5\u671f\u6216\u5206\u7c7b\u2026";
-  browseSearch.setAttribute("aria-label", "\u641c\u7d22\u65e5\u8bb0\u6216\u5206\u7c7b");
-  const clearSearch = make("button", "mj-small-action mj-filter-clear", "\u6e05\u9664");
+  browseSearch.placeholder = "搜索日记正文、日期或分类…";
+  browseSearch.setAttribute("aria-label", "搜索日记或分类");
+  const clearSearch = make("button", "mj-small-action mj-filter-clear", "清除");
   clearSearch.type = "button";
-  clearSearch.setAttribute("aria-label", "\u6e05\u9664\u641c\u7d22");
+  clearSearch.setAttribute("aria-label", "清除搜索");
   clearSearch.hidden = true;
   searchRow.append(browseSearch, clearSearch);
   filterTop.append(filterHead, searchRow);
@@ -366,7 +435,7 @@
   const backButton = make("button", "mj-small-action mj-filter-back", "");
   backButton.type = "button";
   const pathRow = make("nav", "mj-filter-path");
-  pathRow.setAttribute("aria-label", "\u5f53\u524d\u5206\u7c7b\u8def\u5f84");
+  pathRow.setAttribute("aria-label", "当前分类路径");
   navTrail.append(backButton, pathRow);
   const navActions = make("div", "mj-filter-nav-actions");
   filterNav.append(navTrail, navActions);
@@ -379,12 +448,12 @@
   browseFilters.hidden = true;
   const browseFilterControls = make("div", "mj-browse-filter-controls");
   const monthSelect = make("select", "mj-browse-month");
-  monthSelect.setAttribute("aria-label", "\u6309\u6708\u4efd\u7b5b\u9009");
-  const photoToggle = make("button", "mj-browse-pill", "\u4ec5\u770b\u542b\u56fe");
+  monthSelect.setAttribute("aria-label", "按月份筛选");
+  const photoToggle = make("button", "mj-browse-pill", "仅看含图");
   photoToggle.type = "button";
   photoToggle.dataset.filter = "photo";
   photoToggle.setAttribute("aria-pressed", "false");
-  const resetBrowse = make("button", "mj-small-action mj-browse-reset", "\u91cd\u7f6e\u7b5b\u9009");
+  const resetBrowse = make("button", "mj-small-action mj-browse-reset", "重置筛选");
   resetBrowse.type = "button";
   resetBrowse.hidden = true;
   browseFilterControls.append(monthSelect, photoToggle, resetBrowse);
@@ -393,22 +462,22 @@
   browseFilters.append(browseFilterControls, browseCount);
 
   const drawerFooter = make("div", "mj-moji-drawer-foot");
-  const organizeLink = resetIndexLink(M.link("ink notes/\u65e5\u8bb0\u7d22\u5f15", "\u5168\u90e8\u65e5\u8bb0\u4e0e\u6279\u91cf\u6574\u7406", "mj-action mj-action-subtle"));
-  organizeLink.title = "\u8fdb\u5165\u65e5\u8bb0\u7d22\u5f15\u8fdb\u884c\u6279\u91cf\u5f52\u7c7b\u4e0e\u64a4\u9500";
-  const manageToggle = make("button", "mj-action mj-action-subtle mj-home-manage-toggle", "\u7ba1\u7406\u5206\u7c7b");
+  const organizeLink = resetIndexLink(M.link("ink notes/日记索引", "全部日记与批量整理", "mj-action mj-action-subtle"));
+  organizeLink.title = "进入日记索引进行批量归类与撤销";
+  const manageToggle = make("button", "mj-action mj-action-subtle mj-home-manage-toggle", "管理分类");
   manageToggle.type = "button";
   manageToggle.setAttribute("aria-expanded", String(manageOpen));
   drawerFooter.append(organizeLink, manageToggle);
 
-  /* ---------- 按需分类管理（收纳在抽屉内，默认收起） ---------- */
+  /* ---------- 按需分类管理（默认收起且延迟构建） ---------- */
 
   const categorySection = make("section", "mj-section mj-categories mj-home-manage");
   categorySection.hidden = !manageOpen;
   const categoryHead = make("div", "mj-section-head");
   const categoryTitleGroup = make("div", "mj-section-title-group");
-  categoryTitleGroup.appendChild(make("h2", "", "\u5206\u7c7b\u7ba1\u7406"));
-  categoryTitleGroup.appendChild(make("span", "mj-section-hint", "\u5c42\u7ea7\u7528 \u201c/\u201d \u5206\u9694\uff0c\u6700\u591a " + M.LEVEL_MAX + " \u7ea7"));
-  const closeManage = make("button", "mj-small-action mj-home-manage-close", "\u6536\u8d77");
+  categoryTitleGroup.appendChild(make("h2", "", "分类管理"));
+  categoryTitleGroup.appendChild(make("span", "mj-section-hint", "层级用 “/” 分隔，最多 " + M.LEVEL_MAX + " 级"));
+  const closeManage = make("button", "mj-small-action mj-home-manage-close", "返回浏览");
   closeManage.type = "button";
   categoryHead.append(categoryTitleGroup, closeManage);
   categorySection.appendChild(categoryHead);
@@ -418,27 +487,139 @@
   categorySearch.type = "search";
   categorySearch.setAttribute("inputmode", "search");
   categorySearch.setAttribute("enterkeyhint", "search");
-  categorySearch.placeholder = "\u641c\u7d22\u5168\u90e8\u5206\u7c7b\uff08\u540d\u79f0\u6216\u5b8c\u6574\u8def\u5f84\uff09";
-  categorySearch.setAttribute("aria-label", "\u641c\u7d22\u5168\u90e8\u5206\u7c7b");
+  categorySearch.placeholder = "搜索全部分类（名称或完整路径）";
+  categorySearch.setAttribute("aria-label", "搜索全部分类");
   categorySearch.addEventListener("input", () => {
+    managedTarget = "";
     editingCategory = null;
     categoryError = "";
     renderCategoryManager();
   });
   categorySection.append(categorySearch, categoryManager);
 
-  drawer.append(drawerTop, filterBar, browseFilters, drawerFooter, categorySection);
+  function action(cls, label, handler) {
+    const button = make("button", cls, label);
+    button.type = "button";
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  // 同一个抽屉随笔记栏宽度切换，不另建分类或筛选数据源。
+  const tools = make("nav", "mj-journal-tools");
+  tools.setAttribute("aria-label", "日记导航");
+  const icons = {
+    write: "M12 5v14M5 12h14",
+    all: "M4 4h16v16H4zM8 4v16m4-11h4m-4 4h3",
+    calendar: "M4 5h16v15H4zM8 3v4m8-4v4M4 10h16M8 14h1m3 0h1m3 0h1",
+    trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"
+  };
+  function tool(cls, label, icon, handler) {
+    const button = action("mj-journal-tool " + cls, label, handler);
+    const glyph = make("span", "mj-tool-glyph");
+    glyph.setAttribute("aria-hidden", "true");
+    glyph.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="' + icons[icon] + '"/></svg>';
+    button.prepend(glyph);
+    tools.appendChild(button);
+    return button;
+  }
+  tool("mj-new-entry", "写日记", "write", () => composeButton.click());
+  const allButton = tool("mj-all-diaries", "全部日记", "all", () => {
+    setManageOpen(false);
+    calendar.hidden = true;
+    resetAllFilters();
+    if (!wide) setDrawerOpen(false);
+  });
+  allButton.appendChild(make("span", "mj-tool-count", String(entries.length)));
+  const calendar = make("section", "mj-day-grid");
+  calendar.hidden = true;
+  calendar.setAttribute("aria-label", "按日期浏览日记");
+  let calendarMonth = activeDay.slice(0, 7) || activeMonth || monthPrefix;
+  const calendarButton = tool("mj-open-calendar", "日历", "calendar", () => {
+    calendar.hidden = !calendar.hidden;
+    if (!calendar.hidden) {
+      calendarMonth = activeDay.slice(0, 7) || activeMonth || monthPrefix;
+      renderCalendar();
+    }
+    calendarButton.setAttribute("aria-expanded", String(!calendar.hidden));
+  });
+  calendarButton.setAttribute("aria-expanded", "false");
+  tool("mj-open-trash", "回收站", "trash", async () => {
+    const option = app.vault.getConfig?.("trashOption");
+    try {
+      if (option === "local" && app.commands?.executeCommandById("workspace:show-trash")) return;
+      if (option === "system" && !M.isMobile() && typeof require === "function") {
+        const os = require("os");
+        if (os.platform() === "darwin") {
+          const error = await require("electron").shell.openPath(require("path").join(os.homedir(), ".Trash"));
+          if (!error) return;
+        }
+      }
+    } catch (_) { /* 系统不允许打开时给出手动路径。 */ }
+    M.notify(option === "local" ? "请在仓库的 .trash 目录查看已删除文件。" :
+      option === "system" ? "请在设备的系统回收站中查看已删除日记。" : "当前仓库未启用回收站，请检查「文件与链接」中的删除设置。");
+  });
+
+  function renderCalendar() {
+    const [year, month] = calendarMonth.split("-").map(Number);
+    const shift = delta => {
+      calendarMonth = new Date(Date.UTC(year, month - 1 + delta, 1)).toISOString().slice(0, 7);
+      renderCalendar();
+      calendar.querySelector(delta < 0 ? ".mj-prev" : ".mj-next")?.focus();
+    };
+    const prev = action("mj-prev", "‹", () => shift(-1));
+    const next = action("mj-next", "›", () => shift(1));
+    prev.setAttribute("aria-label", "上个月");
+    next.setAttribute("aria-label", "下个月");
+    calendar.replaceChildren(prev, make("strong", "", formatMonthOption(calendarMonth)), next);
+    for (const name of "一二三四五六日") calendar.appendChild(make("span", "", name));
+    const offset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
+    const length = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    for (let day = 1; day <= length; day++) {
+      const key = calendarMonth + "-" + String(day).padStart(2, "0");
+      const cell = action("mj-calendar-day", String(day), () => {
+        activeDay = activeDay === key ? "" : key;
+        activeMonth = "";
+        paintBrowse();
+        if (!wide) setDrawerOpen(false);
+        saveHomeState();
+      });
+      cell.dataset.day = key;
+      cell.setAttribute("aria-label", key);
+      cell.setAttribute("aria-pressed", String(activeDay === key));
+      if (key === today) cell.setAttribute("aria-current", "date");
+      if (day === 1) cell.style.gridColumnStart = String(offset + 1);
+      cell.disabled = !dateSet.has(key);
+      calendar.appendChild(cell);
+    }
+  }
+
+  const createCategory = action("mj-create-category", "＋", () => {
+    setManageOpen(true);
+    goTo("", { focusNew: true });
+  });
+  createCategory.setAttribute("aria-label", "新建顶层分类");
+  createCategory.title = "新建顶层分类";
+  filterHead.appendChild(createCategory);
+  organizeLink.textContent = "批量整理";
+  const undoMove = action("mj-undo-move", "撤销归类", async () => {
+    const undo = M.categoryUndoInfo();
+    if (!M.confirmCategoryUndo(undo)) return;
+    undoMove.disabled = true;
+    try { await M.undoLastCategoryChange(); }
+    catch (error) { M.notify(error.message || "撤销失败"); }
+    finally { undoMove.disabled = false; undoMove.hidden = !M.categoryUndoInfo().available; }
+  });
+  undoMove.hidden = !M.categoryUndoInfo().available;
+  drawerFooter.appendChild(undoMove);
+  drawer.append(drawerTop, tools, calendar, filterBar, browseFilters, drawerFooter, categorySection);
   container.appendChild(drawer);
 
   /* ---------- 主体：浅灰纸面与素白卡片流 ---------- */
 
   const feed = make("section", "mj-moji-feed mj-index-page");
-
-  /* 抽屉收起且处于筛选状态时，在卡片流顶部保留极简路径条，便于直达子分类或一键清除 */
   const activeBar = make("div", "mj-moji-active-bar");
   activeBar.hidden = true;
 
-  /* 往年同日回忆（仅无筛选且存在往年同日记录时轻轻浮现） */
   const onThisDayEntries = entries.filter(entry =>
     entry.date.length >= 10
     && entry.date.slice(5, 10) === todayMonthDay
@@ -446,12 +627,12 @@
   );
   const onThisDayBar = make("div", "mj-on-this-day");
   if (onThisDayEntries.length) {
-    onThisDayBar.appendChild(make("span", "mj-on-this-day-label", "\u90a3\u5e74\u4eca\u65e5"));
+    onThisDayBar.appendChild(make("span", "mj-on-this-day-label", "那年今日"));
     const memoryList = make("div", "mj-on-this-day-list");
     onThisDayEntries.slice(0, 3).forEach(entry => {
       const year = entry.date.slice(0, 4);
-      const item = M.link(entry.page.file.path, year + "\u5e74 \u00b7 " + (entry.summary || entry.label), "mj-on-this-day-link");
-      item.title = entry.date + " \u00b7 " + entry.label;
+      const item = M.link(entry.page.file.path, year + "年 · " + (entry.summary || entry.label), "mj-on-this-day-link");
+      item.title = entry.date + " · " + entry.label;
       memoryList.appendChild(item);
     });
     onThisDayBar.appendChild(memoryList);
@@ -460,42 +641,53 @@
   }
 
   const listRegion = make("div", "mj-index-list mj-moji-list");
+  const pager = M.createDiaryPager(listRegion, {
+    pageSize: BATCH, monthClass: "mj-moji-month", row: ensureCard, onMore: saveHomeState
+  });
   const footRegion = make("div", "mj-index-foot mj-moji-foot");
 
   feed.append(activeBar, onThisDayBar, listRegion, footRegion);
   container.appendChild(feed);
 
-  function setDrawerOpen(next) {
-    drawerOpen = !!next;
-    drawer.hidden = !drawerOpen;
+  function syncDrawer() {
+    drawer.hidden = !wide && !drawerOpen;
     menuButton.setAttribute("aria-expanded", String(drawerOpen));
     menuButton.classList.toggle("is-open", drawerOpen);
+  }
+
+  function setDrawerOpen(next) {
+    if (categoryBusy) return;
+    drawerOpen = !!next;
+    syncDrawer();
     paintActiveBar();
     saveHomeState();
   }
 
   function setManageOpen(next) {
+    if (categoryBusy) return;
     manageOpen = !!next;
-    if (manageOpen && !drawerOpen) setDrawerOpen(true);
+    if (!manageOpen && managedTarget) {
+      managedTarget = "";
+      categorySearch.value = "";
+      manageRendered = false;
+    }
+    if (manageOpen && !wide && !drawerOpen) setDrawerOpen(true);
     categorySection.hidden = !manageOpen;
+    drawer.classList.toggle("is-managing", manageOpen);
     manageToggle.setAttribute("aria-expanded", String(manageOpen));
     manageToggle.classList.toggle("is-active", manageOpen);
+    if (manageOpen && !manageRendered) renderCategoryManager();
     saveHomeState();
   }
 
-  menuButton.classList.toggle("is-open", drawerOpen);
+  syncDrawer();
   manageToggle.classList.toggle("is-active", manageOpen);
   menuButton.addEventListener("click", () => setDrawerOpen(!drawerOpen));
   drawerClose.addEventListener("click", () => setDrawerOpen(false));
   manageToggle.addEventListener("click", () => setManageOpen(!manageOpen));
   closeManage.addEventListener("click", () => setManageOpen(false));
 
-  function categoryScopeEntries() {
-    if (!activeCategory) return entries;
-    return entries.filter(entry =>
-      ownOnly ? entry.category === activeCategory : M.isUnder(entry.category, activeCategory)
-    );
-  }
+  /* ---------- 共享 UI 构建与单次筛选计算 ---------- */
 
   function currentQuery() {
     const raw = browseSearch.value.trim().toLocaleLowerCase();
@@ -503,63 +695,62 @@
     return { raw, cat };
   }
 
-  function matchingCategoryNodes(catQuery) {
-    if (!catQuery) return [];
-    return categoryNodes.filter(node => M.categorySearchKey(node.name).includes(catQuery));
-  }
-
-  function visibleEntries() {
+  function recomputePools() {
+    activeScope = !activeCategory
+      ? entries
+      : entries.filter(entry =>
+        ownOnly ? entry.category === activeCategory : M.isUnder(entry.category, activeCategory)
+      );
     const { raw, cat } = currentQuery();
-    return categoryScopeEntries().filter(entry => {
-      if (activeMonth && entry.monthKey !== activeMonth) return false;
-      if (photosOnly && !entry.hasImage) return false;
-      if (raw) {
-        return entry.searchText.includes(raw) || (cat && entry.categoryKey.includes(cat));
-      }
-      return true;
-    });
+    activePool = (!activeDay && !activeMonth && !photosOnly && !raw)
+      ? activeScope
+      : activeScope.filter(entry => {
+        if (activeDay && entry.date !== activeDay) return false;
+        if (activeMonth && entry.monthKey !== activeMonth) return false;
+        if (photosOnly && !entry.hasImage) return false;
+        if (raw) return entry.searchText.includes(raw) || (cat && entry.categoryKey.includes(cat));
+        return true;
+      });
   }
 
   function hasAnyFilter() {
-    const { raw } = currentQuery();
-    return !!(activeCategory || activeMonth || photosOnly || raw);
+    return !!(activeDay || activeCategory || activeMonth || photosOnly || browseSearch.value.trim());
   }
 
-  function renderMore() {
-    const remaining = visibleEntries().length - shown;
-    if (remaining <= 0) {
-      if (moreButton && moreButton.parentNode) moreButton.remove();
-      return;
-    }
-    if (!moreButton) {
-      moreButton = make("button", "mj-load-more", "");
-      moreButton.type = "button";
-      moreButton.addEventListener("click", () => {
-        flush(BATCH);
-        saveHomeState();
-      });
-    } else if (moreButton.parentNode) {
-      moreButton.remove();
-    }
-    moreButton.textContent = "\u5c55\u5f00\u66f4\u591a\u65e5\u8bb0\uff08\u8fd8\u6709 " + remaining + " \u7bc7\uff09";
-    listRegion.appendChild(moreButton);
-  }
-
-  function flush(count) {
-    if (moreButton && moreButton.parentNode) moreButton.remove();
-    const pool = visibleEntries();
-    let appended = 0;
-    while (shown < pool.length && appended < count) {
-      const entry = pool[shown];
-      if (entry.month !== lastMonth) {
-        lastMonth = entry.month;
-        listRegion.appendChild(make("div", "mj-moji-month", entry.month));
+  function appendPathSteps(targetNav, categoryPath, keepDrawer) {
+    const parts = M.splitPath(categoryPath);
+    [ALL, ...parts].forEach((part, i) => {
+      if (i) {
+        const sep = make("span", "mj-filter-separator", "›");
+        sep.setAttribute("aria-hidden", "true");
+        targetNav.appendChild(sep);
       }
-      listRegion.appendChild(entry.row);
-      shown += 1;
-      appended += 1;
-    }
-    renderMore();
+      const path = parts.slice(0, i).join(M.SEP);
+      const step = make("button", "mj-filter-path-step", part);
+      step.type = "button";
+      step.dataset.category = path;
+      if (i === parts.length) step.setAttribute("aria-current", "page");
+      step.addEventListener("click", () => pickCategory(path || null, { keepDrawer }));
+      targetNav.appendChild(step);
+    });
+  }
+
+  function buildScopeGroup(totalCount, ownCount) {
+    const scope = make("div", "mj-filter-scope");
+    scope.setAttribute("role", "group");
+    scope.setAttribute("aria-label", "筛选范围");
+    [
+      { key: "tree", label: "含子分类 " + totalCount, active: !ownOnly, next: false },
+      { key: "own", label: "仅本级 " + ownCount, active: ownOnly, next: true }
+    ].forEach(item => {
+      const btn = make("button", "mj-filter-scope-btn" + (item.active ? " is-active" : ""), item.label);
+      btn.type = "button";
+      btn.dataset.scope = item.key;
+      btn.setAttribute("aria-pressed", String(item.active));
+      btn.addEventListener("click", () => setOwnOnly(item.next));
+      scope.appendChild(btn);
+    });
+    return scope;
   }
 
   function updateFoot(visibleCount) {
@@ -569,15 +760,15 @@
       return;
     }
     footRegion.hidden = false;
-    const { raw } = currentQuery();
+    const raw = browseSearch.value.trim();
     if (!hasAnyFilter()) {
-      footRegion.textContent = "\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0";
+      footRegion.textContent = "共 " + entries.length + " 篇日记";
       return;
     }
     const prefix = activeCategory && ownOnly && !activeMonth && !photosOnly && !raw
-      ? "\u4ec5\u672c\u7ea7 "
-      : "\u5f53\u524d\u7b5b\u9009 ";
-    footRegion.textContent = prefix + visibleCount + " \u7bc7 \u00b7 \u5168\u90e8\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0";
+      ? "仅本级 "
+      : "当前筛选 ";
+    footRegion.textContent = prefix + visibleCount + " 篇 · 全部共 " + entries.length + " 篇日记";
   }
 
   function paintActiveBar() {
@@ -585,7 +776,7 @@
     const filtered = hasAnyFilter();
     menuDot.hidden = !filtered;
 
-    if (!filtered || drawerOpen) {
+    if (!filtered || (!wide && drawerOpen)) {
       activeBar.hidden = true;
       return;
     }
@@ -596,66 +787,39 @@
 
     if (activeCategory) {
       const parent = M.parentOf(activeCategory);
-      const back = make("button", "mj-small-action mj-filter-back", "\u2039");
+      const back = make("button", "mj-small-action mj-filter-back", "‹");
       back.type = "button";
-      back.title = "\u8fd4\u56de" + (parent ? "\u300c" + M.categoryLabel(parent) + "\u300d" : "\u5168\u90e8");
+      back.title = "返回" + (parent ? "「" + M.categoryLabel(parent) + "」" : "全部");
       back.setAttribute("aria-label", back.title);
       back.addEventListener("click", () => pickCategory(parent || null, { keepDrawer: false }));
       trail.appendChild(back);
 
-      const parts = M.splitPath(activeCategory);
       const crumbs = make("nav", "mj-filter-path");
-      crumbs.setAttribute("aria-label", "\u5f53\u524d\u7b5b\u9009\u5206\u7c7b");
-      [ALL, ...parts].forEach((part, i) => {
-        if (i) {
-          const sep = make("span", "mj-filter-separator", "\u203a");
-          sep.setAttribute("aria-hidden", "true");
-          crumbs.appendChild(sep);
-        }
-        const path = parts.slice(0, i).join(M.SEP);
-        const step = make("button", "mj-filter-path-step", part);
-        step.type = "button";
-        step.dataset.category = path;
-        if (i === parts.length) step.setAttribute("aria-current", "page");
-        step.addEventListener("click", () => pickCategory(path || null, { keepDrawer: false }));
-        crumbs.appendChild(step);
-      });
+      crumbs.setAttribute("aria-label", "当前筛选分类");
+      appendPathSteps(crumbs, activeCategory, false);
       trail.appendChild(crumbs);
     }
 
-    const { raw } = currentQuery();
+    const raw = browseSearch.value.trim();
+    if (activeDay) trail.appendChild(make("span", "mj-moji-active-tag", activeDay));
     if (activeMonth) trail.appendChild(make("span", "mj-moji-active-tag", formatMonthOption(activeMonth)));
-    if (photosOnly) trail.appendChild(make("span", "mj-moji-active-tag", "\u4ec5\u770b\u542b\u56fe"));
-    if (raw) trail.appendChild(make("span", "mj-moji-active-tag", "\u201c" + browseSearch.value.trim() + "\u201d"));
+    if (photosOnly) trail.appendChild(make("span", "mj-moji-active-tag", "仅看含图"));
+    if (raw) trail.appendChild(make("span", "mj-moji-active-tag", "“" + raw + "”"));
 
     const actions = make("div", "mj-moji-active-actions");
     const activeNode = activeCategory ? categoryMap.get(activeCategory) : null;
     const hasChildren = !!(activeNode && activeNode.children.length);
     if (activeCategory && hasChildren) {
       const ownCount = counts.get(activeCategory) || 0;
-      const totalCount = activeNode ? activeNode.total : categoryScopeEntries().length;
-      const scope = make("div", "mj-filter-scope");
-      scope.setAttribute("role", "group");
-      scope.setAttribute("aria-label", "\u7b5b\u9009\u8303\u56f4");
-      [
-        { key: "tree", label: "\u542b\u5b50\u5206\u7c7b " + totalCount, active: !ownOnly, next: false },
-        { key: "own", label: "\u4ec5\u672c\u7ea7 " + ownCount, active: ownOnly, next: true }
-      ].forEach(item => {
-        const btn = make("button", "mj-filter-scope-btn" + (item.active ? " is-active" : ""), item.label);
-        btn.type = "button";
-        btn.dataset.scope = item.key;
-        btn.setAttribute("aria-pressed", String(item.active));
-        btn.addEventListener("click", () => setOwnOnly(item.next));
-        scope.appendChild(btn);
-      });
-      actions.appendChild(scope);
+      const totalCount = activeNode ? activeNode.total : activeScope.length;
+      actions.appendChild(buildScopeGroup(totalCount, ownCount));
     }
     if (activeCategory) {
-      const hubLink = M.link(M.hubLink(activeCategory), "\u5206\u7c7b\u9875 \u2197", "mj-filter-hub-link");
-      hubLink.title = "\u6253\u5f00\u300c" + M.categoryLabel(activeCategory) + "\u300d\u5206\u7c7b\u9875";
+      const hubLink = M.link(M.hubLink(activeCategory), "分类页 ↗", "mj-filter-hub-link");
+      hubLink.title = "打开「" + M.categoryLabel(activeCategory) + "」分类页";
       actions.appendChild(hubLink);
     }
-    const clearAll = make("button", "mj-small-action mj-moji-active-clear", "\u6e05\u9664");
+    const clearAll = make("button", "mj-small-action mj-moji-active-clear", "清除");
     clearAll.type = "button";
     clearAll.addEventListener("click", resetAllFilters);
     actions.appendChild(clearAll);
@@ -663,7 +827,7 @@
     topLine.append(trail, actions);
     activeBar.appendChild(topLine);
 
-    if (activeCategory && hasChildren) {
+    if (!wide && activeCategory && hasChildren) {
       const childRow = make("div", "mj-filter-row mj-moji-active-children");
       categoryNodes
         .filter(node => M.parentOf(node.name) === activeCategory)
@@ -676,7 +840,7 @@
           chip.appendChild(make("span", "mj-filter-count", String(node.total)));
           if (node.children.length) {
             chip.classList.add("is-ancestor");
-            chip.appendChild(make("span", "mj-filter-arrow", "\u203a"));
+            chip.appendChild(make("span", "mj-filter-arrow", "›"));
           }
           chip.addEventListener("click", () => pickCategory(node.name, { keepDrawer: false }));
           childRow.appendChild(chip);
@@ -686,27 +850,30 @@
   }
 
   function paintSecondaryFilters() {
-    const scope = categoryScopeEntries();
     const monthCounts = new Map();
-    scope.forEach(entry => {
-      if (!entry.monthKey) return;
-      monthCounts.set(entry.monthKey, (monthCounts.get(entry.monthKey) || 0) + 1);
+    activeScope.forEach(entry => {
+      if (entry.monthKey) monthCounts.set(entry.monthKey, (monthCounts.get(entry.monthKey) || 0) + 1);
     });
     const months = Array.from(monthCounts.entries());
-    if (activeMonth && !monthCounts.has(activeMonth)) activeMonth = "";
+    if (activeMonth && !monthCounts.has(activeMonth)) {
+      activeMonth = "";
+      recomputePools();
+    }
 
-    const monthScoped = activeMonth ? scope.filter(entry => entry.monthKey === activeMonth) : scope;
-    const photoCount = monthScoped.filter(entry => entry.hasImage).length;
-    const { raw } = currentQuery();
+    let photoCount = 0;
+    for (const entry of activeScope) {
+      if ((!activeMonth || entry.monthKey === activeMonth) && entry.hasImage) photoCount += 1;
+    }
+    const raw = browseSearch.value.trim();
 
     const showMonth = months.length >= 2;
     const showPhoto = photoCount > 0 || photosOnly;
-    const hasSubFilter = !!(activeMonth || photosOnly || raw);
+    const hasSubFilter = !!(activeDay || activeMonth || photosOnly || raw);
 
     monthSelect.hidden = !showMonth;
     if (showMonth) {
       monthSelect.replaceChildren();
-      const allOpt = make("option", "", "\u5168\u90e8\u6708\u4efd");
+      const allOpt = make("option", "", "全部月份");
       allOpt.value = "";
       monthSelect.appendChild(allOpt);
       months.forEach(([key, count]) => {
@@ -720,47 +887,39 @@
     photoToggle.hidden = !showPhoto;
     photoToggle.classList.toggle("is-active", photosOnly);
     photoToggle.setAttribute("aria-pressed", String(photosOnly));
-    photoToggle.textContent = photoCount ? "\u4ec5\u770b\u542b\u56fe " + photoCount : "\u4ec5\u770b\u542b\u56fe";
+    photoToggle.textContent = photoCount ? "仅看含图 " + photoCount : "仅看含图";
 
-    resetBrowse.hidden = !hasAnyFilter();
-
-    const poolCount = visibleEntries().length;
-    browseCount.textContent = hasAnyFilter() ? "\u5339\u914d " + poolCount + " \u7bc7" : "";
+    const filtered = hasAnyFilter();
+    resetBrowse.hidden = !filtered;
+    browseCount.textContent = filtered ? "匹配 " + activePool.length + " 篇" : "";
     browseFilters.hidden = !entries.length || (!showMonth && !showPhoto && !hasSubFilter && !activeCategory);
 
-    if (onThisDayEntries.length) {
-      onThisDayBar.hidden = hasAnyFilter();
-    }
+    if (onThisDayEntries.length) onThisDayBar.hidden = filtered;
   }
 
   function renderList(limit) {
-    listRegion.replaceChildren();
-    shown = 0;
-    lastMonth = "";
-    moreButton = null;
+    pager.render(activePool, limit || BATCH);
 
     if (!entries.length) {
       updateFoot(0);
-      listRegion.appendChild(make("div", "mj-empty", "\u7b2c\u4e00\u7bc7\u65e5\u8bb0\u4f1a\u663e\u793a\u5728\u8fd9\u91cc\u3002"));
+      listRegion.appendChild(make("div", "mj-empty", "第一篇日记会显示在这里。"));
       return;
     }
 
-    const pool = visibleEntries();
-    updateFoot(pool.length);
-    if (!pool.length) {
-      const { raw } = currentQuery();
-      const emptyMessage = raw
-        ? "\u6ca1\u6709\u5339\u914d\u300c" + browseSearch.value.trim() + "\u300d\u7684\u65e5\u8bb0"
+    updateFoot(activePool.length);
+    if (!activePool.length) {
+      const raw = browseSearch.value.trim();
+      const emptyMessage = activeDay ? activeDay + " 没有符合当前筛选的日记" : raw
+        ? "没有匹配「" + raw + "」的日记"
         : photosOnly
-          ? "\u5f53\u524d\u8303\u56f4\u6682\u65e0\u542b\u56fe\u65e5\u8bb0"
+          ? "当前范围暂无含图日记"
           : ownOnly
-            ? "\u672c\u7ea7\u6682\u65e0\u76f4\u63a5\u5f52\u5c5e\u7684\u65e5\u8bb0\uff0c\u53ef\u5207\u56de\u300c\u542b\u5b50\u5206\u7c7b\u300d\u67e5\u770b"
-            : "\u8fd9\u4e2a\u5206\u7c7b\u8fd8\u6ca1\u6709\u65e5\u8bb0";
+            ? "本级暂无直接归属的日记，可切回「含子分类」查看"
+            : "这个分类还没有日记";
       listRegion.appendChild(make("div", "mj-index-empty", emptyMessage));
       return;
     }
 
-    flush(limit || BATCH);
   }
 
   function paintChips() {
@@ -769,7 +928,7 @@
     const parent = activeCategory ? M.parentOf(activeCategory) : "";
     const ownCount = activeCategory ? (counts.get(activeCategory) || 0) : entries.length;
     const totalCount = activeCategory
-      ? (activeNode ? activeNode.total : entries.filter(entry => M.isUnder(entry.category, activeCategory)).length)
+      ? (activeNode ? activeNode.total : activeScope.length)
       : entries.length;
     const { raw, cat } = currentQuery();
 
@@ -780,55 +939,24 @@
     pathRow.replaceChildren();
     navActions.replaceChildren();
     if (activeCategory) {
-      const backTitle = "\u8fd4\u56de" + (parent ? "\u300c" + M.categoryLabel(parent) + "\u300d" : "\u5168\u90e8\u5206\u7c7b");
-      backButton.textContent = "\u2039";
+      const backTitle = "返回" + (parent ? "「" + M.categoryLabel(parent) + "」" : "全部分类");
+      backButton.textContent = "‹";
       backButton.title = backTitle;
       backButton.setAttribute("aria-label", backTitle);
 
-      const parts = M.splitPath(activeCategory);
-      [ALL, ...parts].forEach((part, i) => {
-        if (i) {
-          const separator = make("span", "mj-filter-separator", "\u203a");
-          separator.setAttribute("aria-hidden", "true");
-          pathRow.appendChild(separator);
-        }
-        const path = parts.slice(0, i).join(M.SEP);
-        const step = make("button", "mj-filter-path-step", part);
-        step.type = "button";
-        step.dataset.category = path;
-        if (i === parts.length) step.setAttribute("aria-current", "page");
-        step.addEventListener("click", () => pickCategory(path || null, { keepDrawer: true }));
-        pathRow.appendChild(step);
-      });
+      appendPathSteps(pathRow, activeCategory, true);
 
-      if (hasChildren) {
-        const scope = make("div", "mj-filter-scope");
-        scope.setAttribute("role", "group");
-        scope.setAttribute("aria-label", "\u7b5b\u9009\u8303\u56f4");
-        [
-          { key: "tree", label: "\u542b\u5b50\u5206\u7c7b " + totalCount, active: !ownOnly, next: false },
-          { key: "own", label: "\u4ec5\u672c\u7ea7 " + ownCount, active: ownOnly, next: true }
-        ].forEach(item => {
-          const btn = make("button", "mj-filter-scope-btn" + (item.active ? " is-active" : ""), item.label);
-          btn.type = "button";
-          btn.dataset.scope = item.key;
-          btn.setAttribute("aria-pressed", String(item.active));
-          btn.addEventListener("click", () => setOwnOnly(item.next));
-          scope.appendChild(btn);
-        });
-        navActions.appendChild(scope);
-      } else {
-        navActions.appendChild(make("span", "mj-filter-inline-count", totalCount + " \u7bc7"));
-      }
+      if (hasChildren) navActions.appendChild(buildScopeGroup(totalCount, ownCount));
+      else navActions.appendChild(make("span", "mj-filter-inline-count", totalCount + " 篇"));
 
-      const hubLink = M.link(M.hubLink(activeCategory), "\u5206\u7c7b\u9875 \u2197", "mj-filter-hub-link");
-      hubLink.title = "\u6253\u5f00\u300c" + M.categoryLabel(activeCategory) + "\u300d\u5206\u7c7b\u9875";
+      const hubLink = M.link(M.hubLink(activeCategory), "分类页 ↗", "mj-filter-hub-link");
+      hubLink.title = "打开「" + M.categoryLabel(activeCategory) + "」分类页";
       navActions.appendChild(hubLink);
     }
 
     chipRow.replaceChildren();
-    const matchedCats = raw ? matchingCategoryNodes(cat) : [];
-    const showChips = raw ? matchedCats.length > 0 : (!activeCategory || hasChildren);
+    const matchedCats = raw ? M.searchCategoryNodes(categoryNodes, cat) : [];
+    const showChips = raw ? matchedCats.length > 0 : (wide || !activeCategory || hasChildren);
     chipRow.hidden = !showChips;
     filterBar.classList.toggle("has-chips", showChips);
 
@@ -836,16 +964,19 @@
       ? []
       : raw
         ? matchedCats
-        : categoryNodes.filter(node => M.parentOf(node.name) === (activeCategory || ""));
+        : categoryNodes.filter(node => {
+          if (!wide) return node.parent === (activeCategory || "");
+          for (let p = node.parent; p; p = M.parentOf(p)) if (!expanded.has(p)) return false;
+          return true;
+        });
 
-    const visibleCount = visibleEntries().length;
     filterStatus.textContent = raw
-      ? "\u627e\u5230 " + visibleCount + " \u7bc7\u65e5\u8bb0" + (matchedCats.length ? " \u00b7 " + matchedCats.length + " \u4e2a\u5206\u7c7b" : "")
+      ? "找到 " + activePool.length + " 篇日记" + (matchedCats.length ? " · " + matchedCats.length + " 个分类" : "")
       : activeCategory
         ? (hasChildren
-          ? (ownOnly ? "\u4ec5\u672c\u7ea7 " + ownCount + " \u7bc7" : "\u5171 " + totalCount + " \u7bc7 \u00b7 \u672c\u7ea7 " + ownCount + " \u7bc7")
-          : totalCount + " \u7bc7")
-        : "\u5171 " + entries.length + " \u7bc7";
+          ? (ownOnly ? "仅本级 " + ownCount + " 篇" : "共 " + totalCount + " 篇 · 本级 " + ownCount + " 篇")
+          : totalCount + " 篇")
+        : "共 " + entries.length + " 篇";
 
     if (!showChips || !nodes.length) return;
 
@@ -859,24 +990,62 @@
       if (isActive) chip.classList.add("is-active");
       if (!node.total) chip.classList.add("is-empty");
       chip.setAttribute("aria-pressed", String(isActive));
-      chip.title = M.categoryLabel(node.name) + "\uff08\u672c\u7ea7 " + node.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + node.total + " \u7bc7\uff09";
-      chip.setAttribute("aria-label", "\u67e5\u770b\u5206\u7c7b\uff1a" + M.categoryLabel(node.name) + "\uff0c" + node.total + " \u7bc7");
+      chip.title = M.categoryLabel(node.name) + "（本级 " + node.own + " 篇，含子分类共 " + node.total + " 篇）";
+      chip.setAttribute("aria-label", "查看分类：" + M.categoryLabel(node.name) + "，" + node.total + " 篇");
       chip.appendChild(make("span", "mj-filter-name", label));
       chip.appendChild(make("span", "mj-filter-count", String(node.total)));
-      if (node.children.length) {
+      if (!wide && node.children.length) {
         chip.classList.add("is-ancestor");
-        const arrow = make("span", "mj-filter-arrow", "\u203a");
+        const arrow = make("span", "mj-filter-arrow", "›");
         arrow.setAttribute("aria-hidden", "true");
         chip.appendChild(arrow);
       }
-      chip.addEventListener("click", () => pickCategory(node.name));
-      row.appendChild(chip);
+      chip.addEventListener("click", event => {
+        pickCategory(node.name);
+        if (!event.detail && wide) {
+          Array.from(chipRow.querySelectorAll(".mj-filter-chip")).find(el => el.dataset.category === node.name)?.focus();
+        }
+      });
+      const line = make("div", "mj-branch-line");
+      line.style.setProperty("--depth", String(raw ? 0 : node.depth - 1));
+      if (wide && !raw && node.children.length) {
+        const open = expanded.has(node.name);
+        const toggle = action("mj-branch-toggle", open ? "⌄" : "›", event => {
+          if (open) expanded.delete(node.name);
+          else expanded.add(node.name);
+          paintChips();
+          saveHomeState();
+          if (event.detail === 0) Array.from(chipRow.querySelectorAll("[data-branch]")).find(el => el.dataset.branch === node.name)?.focus();
+        });
+        toggle.dataset.branch = node.name;
+        toggle.setAttribute("aria-label", (open ? "折叠" : "展开") + node.label);
+        toggle.setAttribute("aria-expanded", String(open));
+        line.appendChild(toggle);
+      }
+      line.appendChild(chip);
+      if (node.name !== M.HOLE) {
+        const more = action("mj-branch-more", "⋯", () => {
+          setManageOpen(true);
+          goTo(M.parentOf(node.name), { target: node.name });
+          categorySection.querySelector(".mj-category-manage-actions button:not(:disabled)")?.focus();
+        });
+        more.dataset.manage = node.name;
+        more.title = "管理「" + node.label + "」";
+        more.setAttribute("aria-label", more.title);
+        line.appendChild(more);
+      }
+      row.appendChild(line);
     });
     chipRow.appendChild(row);
   }
 
   function paintBrowse(limit) {
+    recomputePools();
     paintSecondaryFilters();
+    allButton.setAttribute("aria-pressed", String(!hasAnyFilter()));
+    calendarButton.setAttribute("aria-expanded", String(!calendar.hidden));
+    calendarButton.setAttribute("aria-pressed", String(!!activeDay));
+    if (!calendar.hidden) renderCalendar();
     paintChips();
     paintActiveBar();
     renderList(limit);
@@ -884,17 +1053,17 @@
 
   function pickCategory(name, options) {
     activeCategory = name;
+    for (let path = name; path; path = M.parentOf(path)) {
+      if (categoryMap.get(path)?.children.length) expanded.add(path);
+    }
     ownOnly = false;
-    shown = 0;
     browseSearch.value = "";
     const targetNode = name ? categoryMap.get(name) : null;
     const isLeaf = !!(name && targetNode && !targetNode.children.length);
     const keepDrawer = options && options.keepDrawer !== undefined ? options.keepDrawer : !isLeaf;
-    if (!keepDrawer && drawerOpen) {
+    if (!wide && !keepDrawer && drawerOpen) {
       drawerOpen = false;
-      drawer.hidden = true;
-      menuButton.setAttribute("aria-expanded", "false");
-      menuButton.classList.remove("is-open");
+      syncDrawer();
     }
     paintBrowse();
     saveHomeState();
@@ -903,25 +1072,22 @@
   function setOwnOnly(next) {
     if (ownOnly === next) return;
     ownOnly = next;
-    shown = 0;
     paintBrowse();
     saveHomeState();
   }
 
   function resetAllFilters() {
+    activeDay = "";
     activeCategory = null;
     ownOnly = false;
     activeMonth = "";
     photosOnly = false;
     browseSearch.value = "";
-    shown = 0;
     paintBrowse();
     saveHomeState();
   }
 
-  browseSearch.addEventListener("input", () => {
-    paintBrowse();
-  });
+  browseSearch.addEventListener("input", () => paintBrowse());
   browseSearch.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       if (browseSearch.value) {
@@ -938,7 +1104,7 @@
     if (event.key === "Enter") {
       const { cat } = currentQuery();
       if (!cat) return;
-      const hits = matchingCategoryNodes(cat);
+      const hits = M.searchCategoryNodes(categoryNodes, cat);
       if (!hits.length) return;
       const exact = hits.find(node =>
         M.categorySearchKey(node.name) === cat || M.categorySearchKey(node.leaf) === cat
@@ -959,14 +1125,13 @@
     pickCategory(M.parentOf(activeCategory) || null, { keepDrawer: true });
   });
   monthSelect.addEventListener("change", () => {
+    activeDay = "";
     activeMonth = monthSelect.value;
-    shown = 0;
     paintBrowse();
     saveHomeState();
   });
   photoToggle.addEventListener("click", () => {
     photosOnly = !photosOnly;
-    shown = 0;
     paintBrowse();
     saveHomeState();
   });
@@ -979,8 +1144,19 @@
     categoryList = M.categories(currentPages);
     categoryNodes = M.flattenTree(M.categoryTree(currentPages));
     categoryMap = new Map(categoryNodes.map(node => [node.name, node]));
+    // 结构事务会先重映射每个标签的路径，不要用旧的局部状态覆盖它。
+    const state = viewStore.home[homeStateKey];
+    if (state?.expanded) {
+      expanded.clear();
+      state.expanded.forEach(name => { if (categoryMap.has(name)) expanded.add(name); });
+    }
+    if (state && activeCategory && !categoryMap.has(activeCategory)) {
+      activeCategory = M.existingCategory(categoryMap, state.category, null);
+      ownOnly = !!(activeCategory && state.ownOnly);
+    }
+    undoMove.hidden = !M.categoryUndoInfo().available;
     if (activeCategory && !categoryMap.has(activeCategory)) {
-      activeCategory = resolveSavedCategory(activeCategory);
+      activeCategory = M.existingCategory(categoryMap, activeCategory, null);
       ownOnly = false;
     }
   }
@@ -996,14 +1172,14 @@
     categoryManager.querySelector(".mj-category-error")?.remove();
     try {
       const result = await task();
-      if (result && result.ok === false) throw new Error(result.error || "\u5206\u7c7b\u4fdd\u5b58\u5931\u8d25");
+      if (result && result.ok === false) throw new Error(result.error || "分类保存失败");
       if (result !== false) {
         refreshCategorySnapshot();
         paintBrowse();
         if (onSuccess) onSuccess(result);
       }
     } catch (error) {
-      categoryError = error && error.message ? error.message : "\u5206\u7c7b\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5";
+      categoryError = error && error.message ? error.message : "分类保存失败，请重试";
       const message = make("div", "mj-category-error", categoryError);
       message.setAttribute("role", "alert");
       categoryManager.appendChild(message);
@@ -1024,7 +1200,8 @@
   }
 
   function goTo(path, options) {
-    categorySearch.value = "";
+    managedTarget = options?.target || "";
+    categorySearch.value = managedTarget;
     browse = path || "";
     editingCategory = (options && options.edit) || null;
     focusNew = !!(options && options.focusNew);
@@ -1036,11 +1213,11 @@
   function renderEditRow(category, node, list) {
     const item = make("div", "mj-category-manage-item is-editing");
     const form = make("form", "mj-category-edit-form");
-    const input = categoryInput(node.leaf, "\u672c\u7ea7\u540d\u79f0\uff0c\u6216\u5b8c\u6574\u8def\u5f84", M.NAME_MAX * M.LEVEL_MAX + M.LEVEL_MAX - 1);
-    input.setAttribute("aria-label", "\u65b0\u7684\u5206\u7c7b\u540d\u79f0");
-    const save = make("button", "mj-small-action", "\u4fdd\u5b58");
+    const input = categoryInput(node.leaf, "本级名称，或完整路径", M.NAME_MAX * M.LEVEL_MAX + M.LEVEL_MAX - 1);
+    input.setAttribute("aria-label", "新的分类名称");
+    const save = make("button", "mj-small-action", "保存");
     save.type = "submit";
-    const cancel = make("button", "mj-small-action", "\u53d6\u6d88");
+    const cancel = make("button", "mj-small-action", "取消");
     cancel.type = "button";
     cancel.addEventListener("click", () => goTo(browse));
     form.addEventListener("submit", async event => {
@@ -1058,6 +1235,7 @@
   }
 
   function renderCategoryManager() {
+    manageRendered = true;
     categoryManager.replaceChildren();
     const map = categoryMap;
     const query = M.categorySearchKey(categorySearch.value);
@@ -1066,16 +1244,16 @@
 
     const bar = make("div", "mj-category-bar");
     if (browse) {
-      const back = make("button", "mj-small-action mj-category-back", "\u2039 " + (up ? M.leafOf(up) : "\u9876\u5c42"));
+      const back = make("button", "mj-small-action mj-category-back", "‹ " + (up ? M.leafOf(up) : "顶层"));
       back.type = "button";
-      back.title = "\u8fd4\u56de\u4e0a\u4e00\u5c42";
+      back.title = "返回上一层";
       back.addEventListener("click", () => goTo(up));
       bar.appendChild(back);
     }
     const crumbText = make("nav", "mj-category-crumb-text");
-    crumbText.setAttribute("aria-label", "\u5206\u7c7b\u8def\u5f84");
+    crumbText.setAttribute("aria-label", "分类路径");
     const segments = browse ? browse.split(M.SEP) : [];
-    ["\u5168\u90e8\u5206\u7c7b", ...segments].forEach((part, i) => {
+    ["全部分类", ...segments].forEach((part, i) => {
       if (i) crumbText.appendChild(make("span", "", " / "));
       const step = make("button", "mj-category-path-step", part);
       step.type = "button";
@@ -1083,20 +1261,20 @@
       step.addEventListener("click", () => goTo(segments.slice(0, i).join(M.SEP)));
       crumbText.appendChild(step);
     });
-    crumbText.title = browse || "\u5168\u90e8\u5206\u7c7b";
+    crumbText.title = browse || "全部分类";
     bar.appendChild(crumbText);
 
-    if (self) {
-      const selfCount = make("span", "mj-category-bar-count", self.total + " \u7bc7");
-      selfCount.title = "\u672c\u7ea7 " + self.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + self.total + " \u7bc7";
+    if (self && !managedTarget) {
+      const selfCount = make("span", "mj-category-bar-count", self.total + " 篇");
+      selfCount.title = "本级 " + self.own + " 篇，含子分类共 " + self.total + " 篇";
       bar.appendChild(selfCount);
-      const renameSelf = make("button", "mj-small-action", "\u6539\u540d");
+      const renameSelf = make("button", "mj-small-action", "改名");
       renameSelf.type = "button";
-      renameSelf.title = "\u6539\u300c" + self.label + "\u300d\u7684\u540d\u79f0";
-      renameSelf.addEventListener("click", () => goTo(browse, { edit: browse }));
-      const removeSelf = make("button", "mj-small-action is-danger", "\u5220\u9664");
+      renameSelf.title = "改「" + self.label + "」的名称";
+      renameSelf.addEventListener("click", () => goTo(M.parentOf(browse), { edit: browse }));
+      const removeSelf = make("button", "mj-small-action is-danger", "删除");
       removeSelf.type = "button";
-      removeSelf.title = "\u5220\u9664\u300c" + self.label + "\u300d\u53ca\u5176\u5168\u90e8\u5b50\u5206\u7c7b";
+      removeSelf.title = "删除「" + self.label + "」及其全部子分类";
       removeSelf.addEventListener("click", () => runCategoryAction(
         () => M.removeCategory(browse, M.allPages()), () => goTo(up)
       ));
@@ -1107,13 +1285,14 @@
     const list = make("div", "mj-category-manage-list");
     const kids = [];
     map.forEach(node => {
-      if (query ? M.categorySearchKey(node.name).includes(query) : (node.parent || "") === browse) kids.push(node);
+      if (managedTarget ? node.name === managedTarget :
+          query ? M.categorySearchKey(node.name).includes(query) : (node.parent || "") === browse) kids.push(node);
     });
     kids.sort((a, b) => (a.name === M.HOLE ? 1 : 0) - (b.name === M.HOLE ? 1 : 0));
 
-    if (query) list.appendChild(make("div", "mj-category-empty", kids.length ? "\u627e\u5230 " + kids.length + " \u4e2a\u5206\u7c7b" : "\u6ca1\u6709\u5339\u914d\u7684\u5206\u7c7b\uff0c\u8bd5\u8bd5\u5176\u4ed6\u5173\u952e\u8bcd\u3002"));
+    if (query && !managedTarget) list.appendChild(make("div", "mj-category-empty", kids.length ? "找到 " + kids.length + " 个分类" : "没有匹配的分类，试试其他关键词。"));
     if (!kids.length && !query) {
-      list.appendChild(make("div", "mj-category-empty", browse ? "\u672c\u7ea7\u6682\u65e0\u5b50\u5206\u7c7b" : "\u8fd8\u6ca1\u6709\u5206\u7c7b"));
+      list.appendChild(make("div", "mj-category-empty", browse ? "本级暂无子分类" : "还没有分类"));
     }
 
     kids.forEach(node => {
@@ -1129,34 +1308,34 @@
       item.appendChild(link);
 
       if (node.children.length) {
-        const enter = make("button", "mj-category-enter", "\u203a");
+        const enter = make("button", "mj-category-enter", "›");
         enter.type = "button";
-        enter.title = "\u8fdb\u5165\u300c" + node.label + "\u300d\uff0c\u770b\u5b83\u7684\u5b50\u5206\u7c7b";
+        enter.title = "进入「" + node.label + "」，看它的子分类";
         enter.addEventListener("click", () => goTo(category));
         item.appendChild(enter);
       }
 
-      const count = make("span", "mj-category-manage-count", node.total + " \u7bc7");
-      count.title = "\u672c\u7ea7 " + node.own + " \u7bc7\uff0c\u542b\u5b50\u5206\u7c7b\u5171 " + node.total + " \u7bc7";
+      const count = make("span", "mj-category-manage-count", node.total + " 篇");
+      count.title = "本级 " + node.own + " 篇，含子分类共 " + node.total + " 篇";
       item.appendChild(count);
 
       if (category !== M.HOLE) {
         const actions = make("div", "mj-category-manage-actions");
-        const addChild = make("button", "mj-small-action", "\u5b50\u7c7b");
+        const addChild = make("button", "mj-small-action", "子类");
         addChild.type = "button";
-        addChild.title = "\u8fdb\u5165\u300c" + node.label + "\u300d\u5e76\u65b0\u5efa\u5b50\u5206\u7c7b";
+        addChild.title = "进入「" + node.label + "」并新建子分类";
         if (M.depthOf(category) >= M.LEVEL_MAX) {
           addChild.disabled = true;
-          addChild.title = "\u5df2\u8fbe\u5230 " + M.LEVEL_MAX + " \u7ea7\u4e0a\u9650";
+          addChild.title = "已达到 " + M.LEVEL_MAX + " 级上限";
         }
         addChild.addEventListener("click", () => goTo(category, { focusNew: true }));
-        const rename = make("button", "mj-small-action", "\u6539\u540d");
+        const rename = make("button", "mj-small-action", "改名");
         rename.type = "button";
-        rename.title = "\u6539\u300c" + node.label + "\u300d\u7684\u540d\u5b57";
+        rename.title = "改「" + node.label + "」的名字";
         rename.addEventListener("click", () => goTo(M.parentOf(category), { edit: category }));
-        const remove = make("button", "mj-small-action is-danger", "\u5220\u9664");
+        const remove = make("button", "mj-small-action is-danger", "删除");
         remove.type = "button";
-        remove.title = "\u5220\u9664\u300c" + node.label + "\u300d\u53ca\u5176\u5168\u90e8\u5b50\u5206\u7c7b";
+        remove.title = "删除「" + node.label + "」及其全部子分类";
         remove.addEventListener("click", () => runCategoryAction(
           () => M.removeCategory(category, M.allPages()), () => goTo(browse)
         ));
@@ -1172,17 +1351,17 @@
 
     if (query) return;
     if (browse && M.depthOf(browse) >= M.LEVEL_MAX) {
-      categoryManager.appendChild(make("div", "mj-category-empty", "\u5df2\u8fbe\u5230 " + M.LEVEL_MAX + " \u7ea7\u4e0a\u9650\uff0c\u4e0d\u80fd\u7ee7\u7eed\u65b0\u5efa\u5b50\u5206\u7c7b\u3002"));
+      categoryManager.appendChild(make("div", "mj-category-empty", "已达到 " + M.LEVEL_MAX + " 级上限，不能继续新建子分类。"));
       return;
     }
 
     const addForm = make("form", "mj-category-add");
     const input = categoryInput(
       "",
-      browse ? "\u5728\u300c" + M.leafOf(browse) + "\u300d\u4e0b\u65b0\u5efa\u5206\u7c7b" : "\u65b0\u5206\u7c7b\u540d\u79f0\uff08\u53ef\u7528 \u7236/\u5b50 \u5efa\u591a\u7ea7\uff09",
+      browse ? "在「" + M.leafOf(browse) + "」下新建分类" : "新分类名称（可用 父/子 建多级）",
       M.NAME_MAX * M.LEVEL_MAX + M.LEVEL_MAX - 1
     );
-    const add = make("button", "mj-action", "\u6dfb\u52a0");
+    const add = make("button", "mj-action", "添加");
     add.type = "submit";
     addForm.append(input, add);
     addForm.addEventListener("submit", async event => {
@@ -1191,7 +1370,7 @@
         () => M.addCategory(input.value, M.allPages(), browse || undefined), () => goTo(browse)
       );
     });
-    categoryManager.appendChild(addForm);
+    categoryManager.insertBefore(addForm, list);
 
     if (focusNew) {
       focusNew = false;
@@ -1205,15 +1384,65 @@
     }
   });
 
+  function updateLayout(width) {
+    if (width <= 0) return; // 后台标签暂时无宽度，不改变交互状态。
+    const next = width >= 760;
+    if (wide === next) return;
+    wide = next;
+    container.classList.toggle("mj-wide", wide);
+    // 旋转或拖窄分栏时保留正在编辑的表单和焦点，不重建管理面板。
+    if (!wide && (manageOpen || drawer.contains(document.activeElement))) drawerOpen = true;
+    syncDrawer();
+    paintChips();
+    paintActiveBar();
+  }
+  drawer.classList.toggle("is-managing", manageOpen);
+  container.classList.remove("mj-wide");
   paintBrowse(initialBatch);
-  renderCategoryManager();
+  updateLayout(container.clientWidth);
+  if (window.ResizeObserver && dv.component?.register) {
+    const observer = new window.ResizeObserver(([entry]) => updateLayout(entry.contentRect.width));
+    observer.observe(container);
+    dv.component.register(() => observer.disconnect());
+  }
+  // 当地午夜换日；系统休眠或移动端暂停计时器后，在恢复时补刷新。
+  if (dv.component?.register) {
+    let timer, disposed = false;
+    const checkDate = () => {
+      if (disposed) return;
+      window.clearTimeout(timer);
+      if (M.isoDate(M.date("today")) !== today) {
+        disposed = true;
+        const leaf = app.workspace?.getLeavesOfType("markdown").find(l => l.view.containerEl.contains(container));
+        if (leaf?.view.getMode() === "preview" && leaf.view.previewMode?.rerender) leaf.view.previewMode.rerender(true);
+        else M.refresh();
+        return;
+      }
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = window.setTimeout(checkDate, midnight - now + 500);
+    };
+    window.addEventListener("focus", checkDate);
+    document.addEventListener("visibilitychange", checkDate);
+    dv.component.register(() => {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", checkDate);
+      document.removeEventListener("visibilitychange", checkDate);
+    });
+    checkDate();
+  }
+  if (manageOpen) renderCategoryManager();
   saveHomeState();
 
-  /* 旧版分类页安全升级到有边界标记的生成区，保留用户正文与其他属性。 */
-  categoryList.forEach(name => {
-    const task = M.ensureHub(name);
-    if (task && typeof task.catch === "function") task.catch(error => {
-      console.error("\u58a8\u8bb0\uff1a\u5206\u7c7b\u9875\u66f4\u65b0\u5931\u8d25", error);
+  /* 旧版分类页延后至首屏绘制后安全升级，保留用户正文与其他属性。 */
+  const hubTimer = window.setTimeout(() => {
+    categoryList.forEach(name => {
+      const task = M.ensureHub(name);
+      if (task && typeof task.catch === "function") {
+        task.catch(error => console.error("墨记：分类页更新失败", error));
+      }
     });
-  });
+  }, 80);
+  dv.component?.register?.(() => window.clearTimeout(hubTimer));
 })();

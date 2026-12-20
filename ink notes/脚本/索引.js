@@ -4,7 +4,7 @@
  * 顶部逐级浏览分类，支持路径返回与全局分类搜索。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 18) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -109,6 +109,7 @@
   filterBar.appendChild(chipRow);
 
   const listRegion = make("div", "mj-index-list");
+  const pager = M.createDiaryPager(listRegion, { pageSize: BATCH, onMore: saveViewState });
   const footRegion = make("div", "mj-index-foot");
   const bulkTools = make("section", "mj-bulk-tools");
   bulkTools.setAttribute("aria-label", "日记批量归类");
@@ -152,9 +153,6 @@
   let activeCategory = null;
   let ownOnly = false;
   let searchOpen = false;
-  let shown = 0;
-  let moreButton = null;
-  let lastMonth = "";
   let bulkMode = false;
   let bulkBusy = false;
   let targetCategory = "";
@@ -162,6 +160,7 @@
   const selected = new Set();
 
   function saveViewState() {
+    const shown = pager.shown;
     const liveKey = resolveLeafKey();
     if (liveKey !== "default") stateKey = liveKey;
     if (!activeCategory && shown <= BATCH) {
@@ -173,15 +172,6 @@
       ownOnly,
       shown: Math.max(BATCH, shown)
     };
-  }
-
-  function resolveSavedCategory(name) {
-    let current = M.canonicalName(name);
-    while (current) {
-      if (categoryMap.has(current)) return current;
-      current = M.parentOf(current);
-    }
-    return null;
   }
 
   /* 每个下拉框只列当前父级的直属子类；选中父级本身即为有效目标。 */
@@ -251,7 +241,7 @@
       link.classList.toggle("is-disabled", bulkBusy);
       link.setAttribute("aria-disabled", String(bulkBusy));
     });
-    if (moreButton) moreButton.disabled = bulkBusy;
+    pager.button.disabled = bulkBusy;
     selectVisible.disabled = bulkBusy || !pool.length;
     clearSelection.disabled = bulkBusy || !selected.size;
     previewButton.disabled = bulkBusy || !selected.size || !targetCategory;
@@ -319,18 +309,13 @@
   });
   undoButton.addEventListener("click", () => {
     const undo = M.categoryUndoInfo();
-    if (bulkBusy || !undo.available || !window.confirm("撤销上次归入「" + M.categoryLabel(undo.target) + "」的 " + undo.count + " 篇日记？只恢复分类，不覆盖正文。")) return;
+    if (bulkBusy || !M.confirmCategoryUndo(undo)) return;
     runBulk(async () => {
       const result = await M.undoLastCategoryChange();
       selected.clear(); clearPreview();
       bulkStatus.textContent = "已撤销 " + result.changed + " 篇日记的归类。";
     });
   });
-
-  function searchMatches(query) {
-    if (!query) return [];
-    return categoryNodes.filter(node => M.categorySearchKey(node.name).includes(query));
-  }
 
   categorySearch.addEventListener("input", () => { if (!bulkBusy) paintChips(); });
   categorySearch.addEventListener("keydown", event => {
@@ -355,7 +340,7 @@
     if (event.key === "Enter") {
       const query = M.categorySearchKey(categorySearch.value);
       if (!query) return;
-      const hits = searchMatches(query);
+      const hits = M.searchCategoryNodes(categoryNodes, query);
       if (!hits.length) return;
       event.preventDefault();
       const exact = hits.find(node => M.categorySearchKey(node.name) === query || M.categorySearchKey(node.leaf) === query);
@@ -382,43 +367,6 @@
     return entries.filter(matches);
   }
 
-  function renderMore() {
-    const remaining = visibleEntries().length - shown;
-    if (remaining <= 0) {
-      if (moreButton && moreButton.parentNode) moreButton.remove();
-      return;
-    }
-    if (!moreButton) {
-      moreButton = make("button", "mj-load-more", "");
-      moreButton.type = "button";
-      moreButton.addEventListener("click", () => {
-        flush(BATCH);
-        saveViewState();
-      });
-    } else if (moreButton.parentNode) {
-      moreButton.remove();
-    }
-    moreButton.textContent = "\u5c55\u5f00\u66f4\u591a\u65e5\u8bb0\uff08\u8fd8\u6709 " + remaining + " \u7bc7\uff09";
-    listRegion.appendChild(moreButton);
-  }
-
-  function flush(count) {
-    if (moreButton && moreButton.parentNode) moreButton.remove();
-    const pool = visibleEntries();
-    let appended = 0;
-    while (shown < pool.length && appended < count) {
-      const entry = pool[shown];
-      if (entry.month !== lastMonth) {
-        lastMonth = entry.month;
-        listRegion.appendChild(make("div", "mj-index-month", entry.month));
-      }
-      listRegion.appendChild(entry.row);
-      shown += 1;
-      appended += 1;
-    }
-    renderMore();
-  }
-
   function updateFoot(visibleCount) {
     footRegion.textContent = activeCategory
       ? (ownOnly ? "仅本级 " : "当前筛选 ") + visibleCount + " 篇 · 全部共 " + entries.length + " 篇日记"
@@ -426,11 +374,8 @@
   }
 
   function renderList(limit) {
-    listRegion.replaceChildren();
-    shown = 0;
-    lastMonth = "";
-    moreButton = null;
     const pool = visibleEntries();
+    pager.render(pool, limit || BATCH);
     updateFoot(pool.length);
     if (!pool.length) {
       listRegion.appendChild(make("div", "mj-index-empty", ownOnly
@@ -438,16 +383,14 @@
         : "\u8fd9\u4e2a\u5206\u7c7b\u8fd8\u6ca1\u6709\u65e5\u8bb0"));
       return;
     }
-    flush(limit || BATCH);
   }
 
   function setOwnOnly(next) {
     if (bulkBusy || ownOnly === next) return;
     ownOnly = next;
-    shown = 0;
-    saveViewState();
     paintChips();
     renderList();
+    saveViewState();
     clearPreview();
     updateBulk();
   }
@@ -544,7 +487,7 @@
     const nodes = !showChips
       ? []
       : query
-        ? searchMatches(query)
+        ? M.searchCategoryNodes(categoryNodes, query)
         : categoryNodes.filter(node => M.parentOf(node.name) === (activeCategory || ""));
 
     filterStatus.textContent = query
@@ -596,11 +539,10 @@
     activeCategory = name;
     ownOnly = false;
     searchOpen = false;
-    shown = 0;
     categorySearch.value = "";
-    saveViewState();
     paintChips();
     renderList();
+    saveViewState();
     clearPreview();
     updateBulk();
   }
@@ -614,7 +556,7 @@
   const savedView = viewStore.index[stateKey];
   if (savedView && typeof savedView === "object") {
     const savedCategory = M.canonicalName(savedView.category);
-    activeCategory = resolveSavedCategory(savedCategory);
+    activeCategory = M.existingCategory(categoryMap, savedCategory);
     const activeNode = activeCategory ? categoryMap.get(activeCategory) : null;
     ownOnly = !!(savedView.ownOnly && activeCategory && activeCategory === savedCategory && activeNode && activeNode.children.length);
   }

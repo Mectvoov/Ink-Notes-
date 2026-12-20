@@ -141,6 +141,8 @@ async function fixture(names, flags = {}) {
   for (const name of names) put(ROOT + name + '.md', M.hubText(name));
   return {
     M, app: mock, dv, files, put, config, commands, trashed, storage, win,
+    emitVault: (name, ...args) => emit(vaultListeners, name, ...args),
+    emitWorkspace: (name, ...args) => emit(wsListeners, name, ...args),
     emitModify: f => emit(vaultListeners, 'modify', f),
     emitLeafChange: f => { activeFile = f; emit(wsListeners, 'active-leaf-change'); },
     setActiveFile: f => { activeFile = f; },
@@ -526,12 +528,13 @@ test('cachedPreview 与 ensureHub 按 mtime 缓存避免重复读盘，分类改
     // 验证分类改名同步更新已保存的标签页视图状态
     const store = f.M.getViewStore();
     store.index['leaf-1'] = { category: '工作/AI', ownOnly: false, shown: 40 };
-    store.home['leaf-1'] = { category: '工作/AI', ownOnly: false, browse: '工作' };
+    store.home['leaf-1'] = { category: '工作/AI', ownOnly: false, browse: '工作', expanded: ['工作', '工作/AI', '生活'] };
     const renamed = await f.M.renameCategory('工作', '项目', [{ file: { path: diary.path }, category: '工作/AI' }]);
     assert.equal(renamed.ok, true);
     assert.equal(store.index['leaf-1'].category, '项目/AI');
     assert.equal(store.home['leaf-1'].category, '项目/AI');
     assert.equal(store.home['leaf-1'].browse, '项目');
+    assert.equal(store.home['leaf-1'].expanded.join(','), '项目,项目/AI,生活');
   } finally { f.cleanup(); }
 });
 
@@ -577,5 +580,119 @@ test('移动端后台能力：loadPreviews 限制并发读盘，createDiary 在�
     f.app.isMobile = true;
     await f.M.createDiary();
     assert.deepEqual(leafCalls, ['tab', false], '移动端应复用当前叶而非持续新开 tab');
+  } finally { f.cleanup(); }
+});
+
+test('预览读盘失败不缓存空值；同版本并发请求只读取一次', async () => {
+  const f = await fixture(['未分类']);
+  try {
+    let reads = 0;
+    const file = f.put('ink notes/日记/重试.md', '重试成功');
+    f.app.vault.cachedRead = async () => {
+      if (++reads === 1) throw new Error('temporary');
+      return '重试成功';
+    };
+    assert.equal((await f.M.cachedPreview(file)).summary, '');
+    const results = await Promise.all([f.M.cachedPreview(file), f.M.cachedPreview(file)]);
+    assert.equal(results[0].summary, '重试成功');
+    assert.equal(results[1].summary, '重试成功');
+    assert.equal(reads, 2);
+  } finally { f.cleanup(); }
+});
+
+test('删除日记：缺少回收站时安全退出，绝不回退到永久删除', async () => {
+  const f = await fixture(['未分类']);
+  try {
+    const file = f.put('ink notes/日记/保留.md', '保留');
+    let permanent = 0, trashed = 0;
+    f.app.fileManager.trashFile = undefined;
+    f.app.vault.trash = undefined;
+    f.app.vault.delete = async () => { permanent++; };
+    assert.equal(await f.M.deleteDiary({ file }), false);
+    assert.equal(permanent, 0);
+    f.app.vault.trash = async item => { assert.equal(item.path, file.path); trashed++; };
+    f.win.confirm = () => false;
+    assert.equal(await f.M.deleteDiary({ file }), false);
+    f.win.confirm = () => true;
+    assert.equal(await f.M.deleteDiary({ file }), true);
+    assert.equal(trashed, 1);
+  } finally { f.cleanup(); }
+});
+
+async function draftFixture() {
+  const f = await fixture(['未分类']);
+  const {vault, workspace} = f.app;
+  f.dv.date = () => ({weekday: 7, toFormat: key => ({
+    yyyy:'2026', MM:'12', 'yyyy-MM-dd':'2026-12-20', 'HH:mm:ss':'16:09:35',
+    'yyyy/MM/dd':'2026/12/20', 'yyyy-MM-dd-HHmmss':'2026-12-20-160935'
+  })[key] || '2026-W51'});
+  workspace.getLeaf = () => ({openFile: async file => f.emitLeafChange(file)});
+  workspace.getLeavesOfType = () => [];
+  vault.getConfig = () => 'local';
+  vault.trash = async (file, system) => {
+    assert.equal(system, false);
+    await f.app.fileManager.trashFile(file);
+  };
+  f.win.setTimeout = (fn, delay) => setTimeout(fn, Math.min(15, delay));
+  return f;
+}
+
+test('新建日记：只有离开后仍完全未改的本次新建文件进入回收站', async () => {
+  const f = await draftFixture();
+  try {
+    const file = await f.M.createDiary();
+    const old = f.put('ink notes/日记/已有.md', file.content);
+    assert.equal(f.trashed.length, 0);
+    f.emitLeafChange(old);
+    await new Promise(r => setTimeout(r, 50));
+    f.emitLeafChange(null);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(f.trashed, [file.path]);
+    assert.equal(f.files.get(old.path), old);
+  } finally { f.cleanup(); }
+});
+
+test('新建日记：正文、图片、分类、撤回编辑、改名、未保存编辑和路径替换都要保留', async () => {
+  for (const scenario of ['text','photo','category','editor','rename','dirty','replace','return','disabled','unload','readRace']) {
+    const f = await draftFixture();
+    try {
+      const file = await f.M.createDiary();
+      if (scenario === 'text') file.content += '正文';
+      if (scenario === 'photo') file.content += '![[照片.png]]';
+      if (scenario === 'category') file.content = file.content.replace('未分类','生活');
+      if (scenario === 'editor') f.emitWorkspace('editor-change', {}, {file});
+      if (scenario === 'rename') f.emitVault('rename', file, file.path);
+      if (scenario === 'dirty') f.app.workspace.getLeavesOfType = () => [{view:{file,editor:{getValue:()=>file.content+'尚未保存'}}}];
+      if (scenario === 'replace') f.put(file.path, file.content);
+      if (scenario === 'disabled') f.app.vault.getConfig = () => 'none';
+      if (scenario === 'readRace') f.app.vault.read = async () => { f.emitWorkspace('editor-change', {}, {file}); return file.content; };
+      f.emitLeafChange(f.config);
+      if (scenario === 'return') f.emitLeafChange(file);
+      if (scenario === 'unload') f.cleanup();
+      await new Promise(r => setTimeout(r, 35));
+      assert.equal(f.trashed.length, 0, scenario);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('模板日记：必须先看到空文件创建事件，再核对模板写入，已有文件不能登记', async () => {
+  const f = await draftFixture();
+  try {
+    const raw = f.M.diaryText(f.dv.date()) + '\n';
+    const head = raw.split('```dataviewjs')[0];
+    for (const fresh of [false, true]) {
+      const file = f.put('ink notes/日记/' + (fresh ? '新建' : '已有') + '.md', '');
+      file.stat = {size:0, mtime:1};
+      if (fresh) f.emitVault('create', file);
+      f.emitLeafChange(file);
+      f.M.expectDiaryTemplate(file, head);
+      file.content = raw;
+      f.emitModify(file);
+      await new Promise(r => setTimeout(r, 3));
+      f.setActiveFile(null);
+      f.emitWorkspace('file-open', null);
+      await new Promise(r => setTimeout(r, 45));
+    }
+    assert.deepEqual(f.trashed, ['ink notes/日记/新建.md']);
   } finally { f.cleanup(); }
 });

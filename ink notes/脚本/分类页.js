@@ -3,7 +3,7 @@
  * 复用 ink notes/脚本/moji-core.js；预览标题优先显示正文摘要，无正文时回退显示分类。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 18) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -47,52 +47,26 @@
     if (day) datedPages.push({ page, day });
   }
   const previews = await M.loadPreviews(datedPages.map(({ page }) => app.vault.getAbstractFileByPath(page.file.path)));
-  const entries = datedPages.map(({ page, day }, i) => {
-    const built = M.buildDiaryRow(page, day, previews[i], { categories: categoryList });
-    return { row: built.row, month: M.chineseMonth(day) };
-  });
+  const entries = datedPages.map(({ page, day }, i) => ({
+    page,
+    day,
+    preview: previews[i],
+    month: M.chineseMonth(day),
+    row: null
+  }));
+
+  function ensureRow(entry) {
+    if (!entry.row) {
+      entry.row = M.buildDiaryRow(entry.page, entry.day, entry.preview, { categories: categoryList }).row;
+    }
+    return entry.row;
+  }
 
   const listRegion = make("div", "mj-index-list");
   const footRegion = make("div", "mj-index-foot", "\u5171 " + entries.length + " \u7bc7\u65e5\u8bb0");
   container.appendChild(listRegion);
   container.appendChild(footRegion);
 
-  let shown = 0;
-  let lastMonth = "";
-  let moreButton = null;
-
-  function renderMore() {
-    const remaining = entries.length - shown;
-    if (remaining <= 0) {
-      if (moreButton && moreButton.parentNode) moreButton.remove();
-      return;
-    }
-    if (!moreButton) {
-      moreButton = make("button", "mj-load-more", "");
-      moreButton.type = "button";
-      moreButton.addEventListener("click", () => flush(BATCH));
-    } else if (moreButton.parentNode) {
-      moreButton.remove();
-    }
-    moreButton.textContent = "\u5c55\u5f00\u66f4\u591a\u65e5\u8bb0\uff08\u8fd8\u6709 " + remaining + " \u7bc7\uff09";
-    listRegion.appendChild(moreButton);
-  }
-
-  function flush(count) {
-    if (moreButton && moreButton.parentNode) moreButton.remove();
-    let appended = 0;
-    while (shown < entries.length && appended < count) {
-      const entry = entries[shown];
-      if (entry.month !== lastMonth) {
-        lastMonth = entry.month;
-        listRegion.appendChild(make("div", "mj-index-month", entry.month));
-      }
-      listRegion.appendChild(entry.row);
-      shown += 1;
-      appended += 1;
-    }
-    renderMore();
-  }
-
-  flush(BATCH);
+  const pager = M.createDiaryPager(listRegion, { pageSize: BATCH, row: ensureRow });
+  pager.render(entries);
 })();
