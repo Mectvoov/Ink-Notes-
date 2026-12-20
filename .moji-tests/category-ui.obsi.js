@@ -145,6 +145,11 @@
       let writes = 0;
       f.M.addCategory = () => { writes++; return new Promise(resolve => { finish = resolve; }); };
       const view = await f.home();
+      assert(view.host.querySelector(".mj-moji-drawer").hidden, "首页抽屉默认应收起以保持纯浏览");
+      assert(view.host.querySelector(".mj-home-manage").hidden, "首页分类管理默认应收起");
+      view.host.querySelector(".mj-moji-menu-btn").click();
+      view.host.querySelector(".mj-home-manage-toggle").click();
+      assert(!view.host.querySelector(".mj-home-manage").hidden, "点击管理分类未展开面板");
       const form = view.host.querySelector(".mj-category-add");
       form.querySelector("input").value = "保留草稿";
       form.dispatchEvent(new Event("submit", { cancelable: true }));
@@ -163,6 +168,8 @@
       const day = { weekday: 6, toFormat: () => "2026-11-28", minus() { return this; } };
       f.M.date = () => day; f.M.isoDate = () => "2026-11-28";
       const view = await f.home();
+      view.host.querySelector(".mj-moji-menu-btn").click();
+      view.host.querySelector(".mj-home-manage-toggle").click();
       const input = view.host.querySelector(".mj-category-search");
       input.value = "工作 / ai"; input.dispatchEvent(new Event("input"));
       assert(view.host.querySelectorAll(".mj-category-manage-name").length === 1, "首页路径搜索失败");
@@ -439,35 +446,113 @@
       assert(fallback.host.querySelector('.mj-filter-path-step[aria-current="page"]')?.textContent === "工作", "子分类被删除后未回退到父分类");
     } finally { f.cleanup(); }
   });
-  await test("首页分类管理返回保持子分类，点全部日记重置索引筛选", async () => {
+  await test("首页默认纯浏览：居中日期、卡片流、抽屉检索/分类/月份/含图筛选与返回记忆", async () => {
     const { f } = await indexFixture();
     try {
-      const makeDay = n => ({
+      const makeDay = (y, m, d) => ({
+        year: y,
+        month: m,
         weekday: 6,
-        toFormat: fmt => fmt === "yyyy-MM" ? "2026-11" : fmt === "dd" ? String(n) : "2026-11-" + String(n).padStart(2, "0"),
-        minus: ({ days = 1 } = {}) => makeDay(n - days)
+        toFormat: fmt => fmt === "yyyy-MM"
+          ? y + "-" + String(m).padStart(2, "0")
+          : fmt === "dd"
+            ? String(d).padStart(2, "0")
+            : fmt === "d"
+              ? String(d)
+              : y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0"),
+        minus: ({ days = 1 } = {}) => makeDay(y, m, d - days)
       });
-      f.M.date = () => makeDay(28); f.M.isoDate = () => "2026-11-28";
+      const richPages = [
+        ...Array.from({ length: 22 }, (_, i) => ({
+          type: "diary", date: "2026-11-28", time: "14:51:09", category: "工作",
+          file: { path: "work-" + i + ".md", name: "工作" + i, raw: "工作正文第" + i + "篇" }
+        })),
+        {
+          type: "diary", date: "2026-11-27", time: "09:05:12", category: "工作/AI",
+          file: { path: "ai-0.md", name: "ai0", raw: "探索智能笔记![[cover.png]]" }
+        },
+        ...Array.from({ length: 22 }, (_, i) => ({
+          type: "diary", date: "2026-10-08", time: "08:22:00", category: "生活",
+          file: { path: "life-" + i + ".md", name: "生活" + i, raw: "十月生活随笔" + i }
+        }))
+      ];
+      const lookup = f.mock.vault.getAbstractFileByPath;
+      f.mock.vault.getAbstractFileByPath = path => richPages.find(p => p.file.path === path)?.file || lookup(path);
+      f.mock.vault.cachedRead = async file => file.raw;
+      f.M.allPages = () => richPages;
+      f.M.resolveImage = () => null;
+      f.M.date = value => {
+        if (value === "today") return makeDay(2026, 12, 20);
+        const parts = String(value || "2026-11-28").split("-").map(Number);
+        return makeDay(parts[0] || 2026, parts[1] || 11, parts[2] || 28);
+      };
+      f.M.isoDate = d => d.toFormat("yyyy-MM-dd");
 
       const home1 = await f.home();
-      home1.host.querySelector(".mj-category-enter").click();
-      assert(home1.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页未能进入子分类管理");
+      assert(home1.host.querySelector(".mj-moji-day")?.textContent === "20", "首页未渲染居中大日期");
+      assert(home1.host.querySelector(".mj-moji-subdate")?.textContent.includes("十二月"), "首页未渲染中文月份与星期");
+      assert(home1.host.querySelector(".mj-moji-drawer").hidden, "首页抽屉默认应收起");
+      assert(home1.host.querySelector(".mj-moji-active-bar").hidden, "无筛选时不应展示活跃筛选条");
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 40, "首页应默认分页展示 40 篇日记");
+      assert(home1.host.querySelector(".mj-moji-card-time")?.textContent === "14:51", "卡片左侧时间应精简为 HH:mm");
+      home1.host.querySelector(".mj-load-more").click();
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 45, "首页应可直接展开全部日记");
+
+      const topBtns = [...home1.host.querySelectorAll(".mj-moji-topbar .mj-moji-icon-btn")];
+      assert(topBtns[0]?.classList.contains("mj-moji-compose-btn") && topBtns[1]?.classList.contains("mj-moji-menu-btn"), "顶栏按钮应为左落笔、右菜单");
+      home1.host.querySelector(".mj-moji-menu-btn").click();
+      assert(!home1.host.querySelector(".mj-moji-drawer").hidden, "点击右上角菜单未展开抽屉");
+
+      const search = home1.host.querySelector(".mj-filter-search");
+      search.value = "智能笔记"; search.dispatchEvent(new Event("input"));
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 1, "统一搜索未能按日记正文筛选");
+      search.value = ""; search.dispatchEvent(new Event("input"));
+
+      const monthSelect = home1.host.querySelector(".mj-browse-month");
+      assert(!monthSelect.hidden, "多月份时应显示月份筛选");
+      monthSelect.value = "2026-10"; monthSelect.dispatchEvent(new Event("change"));
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 22, "按月份筛选数量异常");
+      monthSelect.value = ""; monthSelect.dispatchEvent(new Event("change"));
+
+      const photoBtn = home1.host.querySelector('.mj-browse-pill[data-filter="photo"]');
+      assert(!photoBtn.hidden, "存在含图日记时应显示仅看含图按钮");
+      photoBtn.click();
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 1, "仅看含图筛选异常");
+      photoBtn.click();
+
+      home1.host.querySelector('.mj-moji-drawer .mj-filter-chip[data-category="工作"]').click();
+      assert(!home1.host.querySelector(".mj-moji-drawer").hidden, "点父分类应保留抽屉便于继续选子分类");
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 23, "父分类默认应包含子分类");
+      home1.host.querySelector('.mj-moji-drawer .mj-filter-chip[data-category="工作/AI"]').click();
+      assert(home1.host.querySelector(".mj-moji-drawer").hidden, "选中末级分类后应自动收起抽屉回到卡片流");
+      assert(!home1.host.querySelector(".mj-moji-active-bar").hidden, "抽屉收起后应显示精简路径条");
+      assert(home1.host.querySelectorAll(".mj-moji-card").length === 1, "子分类筛选数量异常");
       home1.unload();
 
       const home2 = await f.home();
-      assert(home2.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页返回后未保持当前分类层级");
+      assert(home2.host.querySelector('.mj-moji-active-bar .mj-filter-path-step[aria-current="page"]')?.textContent === "AI", "返回首页后未保持所选子分类");
+      assert(home2.host.querySelectorAll(".mj-moji-card").length === 1, "返回首页后未保持子分类筛选结果");
+
+      home2.host.querySelector(".mj-moji-menu-btn").click();
+      home2.host.querySelector(".mj-home-manage-toggle").click();
+      home2.host.querySelector(".mj-category-enter").click();
+      assert(home2.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页未能进入子分类管理");
+      home2.unload();
+
+      const home3 = await f.home();
+      assert(home3.host.querySelector('.mj-category-path-step[aria-current="location"]')?.textContent === "工作", "首页返回后未保持分类管理层级");
 
       const idx1 = await f.index();
       idx1.host.querySelector('.mj-filter-chip[data-category="工作"]').click();
       idx1.host.querySelector('.mj-filter-chip[data-category="工作/AI"]').click();
       idx1.unload();
 
-      const allLink = [...home2.host.querySelectorAll("a.mj-action")].find(a => a.textContent === "全部日记");
-      assert(allLink, "首页缺少全部日记入口");
+      const allLink = [...home3.host.querySelectorAll(".mj-moji-drawer a.mj-action")].find(a => a.textContent.includes("批量整理"));
+      assert(allLink, "首页抽屉缺少进入日记索引/批量整理入口");
       allLink.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
 
       const idx2 = await f.index();
-      assert(idx2.host.querySelector(".mj-filter-nav").hidden, "从首页点全部日记后未重置索引筛选");
+      assert(idx2.host.querySelector(".mj-filter-nav").hidden, "从首页进入索引后未重置索引筛选");
     } finally { f.cleanup(); }
   });
   await test("多标签页各自隔离保存子分类状态，不互相覆盖", async () => {
@@ -564,6 +649,65 @@
       await tick();
       f.doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       assert(!f.doc.querySelector(".mj-context-menu"), "Escape 未关闭右键菜单");
+      assert(!f.doc.querySelector(".mj-sheet-backdrop"), "关闭菜单后残留底部遮罩");
+      assert([...f.vListeners.values()].every(set => !set.size), "关闭菜单后残留 visualViewport 监听");
+    } finally {
+      f.M.closeMenu();
+      f.cleanup();
+    }
+  });
+  await test("移动端适配：底部抽屉遮罩关闭、长按触发菜单且分类选择器不自动抢焦弹键盘", async () => {
+    const f = await fixture();
+    try {
+      f.mock.isMobile = true;
+      const view = await f.picker();
+      let focused = false;
+      view.host.querySelector(".mj-picker-current").click();
+      const panel = f.doc.querySelector(".mj-picker-panel");
+      assert(panel && panel.classList.contains("is-mobile-sheet"), "移动端分类选择器未启用紧凑面板样式");
+      const searchInput = panel.querySelector(".mj-category-search");
+      assert(f.doc.activeElement !== searchInput, "移动端打开分类选择器不应自动聚焦搜索框弹出键盘");
+      view.unload();
+      assert([...f.vListeners.values()].every(set => !set.size), "销毁选择器后残留 visualViewport 监听");
+
+      const page = { type: "diary", category: "生活", file: { path: "test.md", name: "测试" } };
+      let openedMenu = false;
+      let clickedAfterLongPress = false;
+      const card = f.doc.createElement("div");
+      card.addEventListener("click", () => { clickedAfterLongPress = true; });
+      f.M.bindPageMenu(card, page, {
+        categories: ["生活", "工作"],
+        openMenu: (ev, p, list) => {
+          openedMenu = true;
+          f.M.showPageMenu(ev, p, list);
+        }
+      });
+
+      // 滑动超过 10px 时应取消长按，不误弹菜单
+      const touchStartSlide = new Event("touchstart");
+      touchStartSlide.touches = [{ clientX: 50, clientY: 50 }];
+      card.dispatchEvent(touchStartSlide);
+      const touchMoveSlide = new Event("touchmove");
+      touchMoveSlide.touches = [{ clientX: 50, clientY: 80 }];
+      card.dispatchEvent(touchMoveSlide);
+      await new Promise(r => window.setTimeout(r, 500));
+      assert(!openedMenu, "滑动手势误触发了长按菜单");
+
+      // 静止长按应弹出底部抽屉菜单，且吞掉松手后的误触点击
+      const touchStartHold = new Event("touchstart");
+      touchStartHold.touches = [{ clientX: 60, clientY: 60 }];
+      card.dispatchEvent(touchStartHold);
+      await new Promise(r => window.setTimeout(r, 500));
+      assert(openedMenu, "长按未触发移动端底部菜单");
+      const sheet = f.doc.querySelector(".mj-context-menu.is-sheet");
+      const backdrop = f.doc.querySelector(".mj-sheet-backdrop");
+      assert(sheet && backdrop, "窄屏/移动端未以底部抽屉与遮罩呈现菜单");
+      card.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      assert(!clickedAfterLongPress, "长按触发后未拦截紧随的点击事件");
+
+      backdrop.click();
+      assert(!f.doc.querySelector(".mj-context-menu") && !f.doc.querySelector(".mj-sheet-backdrop"), "点击遮罩未关闭底部菜单");
+      assert([...f.listeners.values(), ...f.vListeners.values()].every(set => !set.size), "底部抽屉关闭后残留监听");
     } finally {
       f.M.closeMenu();
       f.cleanup();
@@ -609,7 +753,9 @@
           { raw: "![[图片.png]]", category: "生活", expected: "生活" },
           { raw: "", expected: "未分类" },
           { raw: "这是正文，不应被分类替代。", category: "工作", expected: "这是正文，不应被分类替代。" },
-          { raw: "文".repeat(40), category: "生活", expected: "文".repeat(29) + "…" }
+          viewName === "home"
+            ? { raw: "文".repeat(80), category: "生活", expected: "文".repeat(71) + "…" }
+            : { raw: "文".repeat(40), category: "生活", expected: "文".repeat(29) + "…" }
         ];
         const pages = samples.map((sample, i) => ({
           type: "diary", date: "2026-11-20", category: sample.category,

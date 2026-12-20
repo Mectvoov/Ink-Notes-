@@ -4,7 +4,7 @@
  * 顶部逐级浏览分类，支持路径返回与全局分类搜索。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -42,10 +42,7 @@
     const day = M.date(M.pageDate(page));
     if (day) datedPages.push({ page, day });
   }
-  const previews = await Promise.all(datedPages.map(({ page }) => {
-    const file = app.vault.getAbstractFileByPath(page.file.path);
-    return M.cachedPreview(file);
-  }));
+  const previews = await M.loadPreviews(datedPages.map(({ page }) => app.vault.getAbstractFileByPath(page.file.path)));
 
   datedPages.forEach(({ page, day }, i) => {
     const built = M.buildDiaryRow(page, day, previews[i], {
@@ -84,6 +81,8 @@
   const searchRow = make("div", "mj-filter-search-row");
   const categorySearch = make("input", "mj-filter-search");
   categorySearch.type = "search";
+  categorySearch.setAttribute("inputmode", "search");
+  categorySearch.setAttribute("enterkeyhint", "search");
   categorySearch.placeholder = "搜索分类或路径";
   categorySearch.setAttribute("aria-label", "搜索全部分类");
   const clearSearch = make("button", "mj-small-action mj-filter-clear", "清除");

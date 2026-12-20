@@ -3,7 +3,7 @@
  * 复用 ink notes/脚本/moji-core.js；预览标题优先显示正文摘要，无正文时回退显示分类。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -46,10 +46,7 @@
     const day = M.date(M.pageDate(page));
     if (day) datedPages.push({ page, day });
   }
-  const previews = await Promise.all(datedPages.map(({ page }) => {
-    const file = app.vault.getAbstractFileByPath(page.file.path);
-    return M.cachedPreview(file);
-  }));
+  const previews = await M.loadPreviews(datedPages.map(({ page }) => app.vault.getAbstractFileByPath(page.file.path)));
   const entries = datedPages.map(({ page, day }, i) => {
     const built = M.buildDiaryRow(page, day, previews[i], { categories: categoryList });
     return { row: built.row, month: M.chineseMonth(day) };

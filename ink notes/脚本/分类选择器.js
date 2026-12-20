@@ -6,7 +6,7 @@
  *       补建分类 hub 页与目录。「＋ 新建分类」建在当前所进层级下。
  */
 (async () => {
-  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 11) {
+  if (!window.__MOJI_CORE__ || window.__MOJI_CORE__.VERSION !== 13) {
     try {
       await dv.view("ink notes/脚本/moji-core");
     } catch (err) {
@@ -67,6 +67,8 @@
   quick.className = "mj-picker-quick";
   const search = document.createElement("input");
   search.type = "search";
+  search.setAttribute("inputmode", "search");
+  search.setAttribute("enterkeyhint", "search");
   search.className = "mj-category-input mj-category-search";
   search.placeholder = "搜索全部分类";
   search.setAttribute("aria-label", "搜索全部分类");
@@ -301,12 +303,17 @@
     const viewport = window.visualViewport;
     const viewportTop = viewport ? viewport.offsetTop : 0;
     const viewportHeight = viewport ? viewport.height : window.innerHeight;
+    const viewportWidth = viewport ? viewport.width : window.innerWidth;
+    const compact = M.isCompactViewport();
+    panel.classList.toggle("is-mobile-sheet", compact);
     const bottom = viewportTop + viewportHeight - margin;
-    const maxHeight = Math.max(0, Math.min(340, viewportHeight - margin * 2));
+    const maxHeight = Math.max(0, Math.min(compact ? 420 : 340, viewportHeight - margin * 2));
     panel.style.maxHeight = maxHeight + "px";
-    const width = panel.offsetWidth;
+    const width = panel.offsetWidth || Math.min(268, viewportWidth - margin * 2);
     const height = Math.min(panel.offsetHeight, maxHeight);
-    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+    const left = compact
+      ? Math.max(margin, Math.round((viewportWidth - width) / 2))
+      : Math.max(margin, Math.min(rect.left, viewportWidth - width - margin));
     let top = rect.bottom + gap;
     if (top + height > bottom) {
       const above = rect.top - gap - height;
@@ -331,7 +338,10 @@
     if (viewportHandler) {
       window.removeEventListener("scroll", viewportHandler, true);
       window.removeEventListener("resize", viewportHandler);
-      if (window.visualViewport) window.visualViewport.removeEventListener("resize", viewportHandler);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener("resize", viewportHandler);
+        window.visualViewport.removeEventListener("scroll", viewportHandler);
+      }
       viewportHandler = null;
     }
     window.clearTimeout(focusTimer);
@@ -353,7 +363,7 @@
     root.classList.add("is-open");
     positionPanel();
     paintCurrent();
-    search.focus();
+    if (!M.isMobile()) search.focus();
     outsideHandler = event => {
       if (root.contains(event.target) || panel.contains(event.target)) return;
       closePanel();
@@ -372,7 +382,10 @@
     document.addEventListener("keydown", escHandler, true);
     window.addEventListener("scroll", viewportHandler, true);
     window.addEventListener("resize", viewportHandler);
-    if (window.visualViewport) window.visualViewport.addEventListener("resize", viewportHandler);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", viewportHandler);
+      window.visualViewport.addEventListener("scroll", viewportHandler);
+    }
   }
 
   function togglePanel() {

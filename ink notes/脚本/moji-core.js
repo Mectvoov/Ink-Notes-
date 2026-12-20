@@ -5,7 +5,7 @@
  */
 (async () => {
   const KEY = "__MOJI_CORE__";
-  const VERSION = 11;
+  const VERSION = 13;
   if (window[KEY] && window[KEY].VERSION === VERSION) return;
 
   const CONFIG_PATH = "ink notes/分类配置.md";
@@ -395,11 +395,41 @@
   const excerptCache = new Map();
   const verifiedHubs = new Map();
 
+  function isMobile() {
+    if (app && typeof app.isMobile === "boolean") return app.isMobile;
+    return !!(typeof document !== "undefined" && document.body && document.body.classList
+      && (document.body.classList.contains("is-mobile") || document.body.classList.contains("is-phone")));
+  }
+
+  function isCompactViewport() {
+    if (isMobile()) return true;
+    const width = typeof window !== "undefined"
+      ? ((window.visualViewport && window.visualViewport.width) || window.innerWidth || 0)
+      : 0;
+    return width > 0 && width <= 600;
+  }
+
+  function notify(message) {
+    if (typeof Notice === "function") {
+      try {
+        new Notice(message);
+        return;
+      } catch (err) {
+        /* 回退到 alert */
+      }
+    }
+    if (typeof window !== "undefined" && typeof window.alert === "function") {
+      window.alert(message);
+    }
+  }
+
   async function cachedPreview(file) {
-    if (!file) return { summary: "", imagePath: "" };
+    if (!file) return { summary: "", longSummary: "", imagePath: "" };
     const stamp = file.stat && typeof file.stat.mtime === "number" ? file.stat.mtime : 0;
     const hit = excerptCache.get(file.path);
-    if (hit && hit.stamp === stamp) return { summary: hit.summary, imagePath: hit.imagePath };
+    if (hit && hit.stamp === stamp) {
+      return { summary: hit.summary, longSummary: hit.longSummary, imagePath: hit.imagePath };
+    }
     let raw = "";
     try {
       raw = await app.vault.cachedRead(file);
@@ -407,9 +437,43 @@
       raw = "";
     }
     const summary = excerpt(raw);
+    const longSummary = excerpt(raw, 72);
     const imagePath = firstImage(raw);
-    excerptCache.set(file.path, { stamp, summary, imagePath });
-    return { summary, imagePath };
+    excerptCache.set(file.path, { stamp, summary, longSummary, imagePath });
+    return { summary, longSummary, imagePath };
+  }
+
+  /* 移动端限制并发读盘，避免数百篇日记同时打开文件造成卡顿 */
+  async function loadPreviews(files, concurrency) {
+    const list = Array.isArray(files) ? files : [];
+    const output = new Array(list.length);
+    const pending = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const file = list[i];
+      if (!file) {
+        output[i] = { summary: "", longSummary: "", imagePath: "" };
+        continue;
+      }
+      const stamp = file.stat && typeof file.stat.mtime === "number" ? file.stat.mtime : 0;
+      const hit = excerptCache.get(file.path);
+      if (hit && hit.stamp === stamp) {
+        output[i] = { summary: hit.summary, longSummary: hit.longSummary, imagePath: hit.imagePath };
+      } else {
+        pending.push(i);
+      }
+    }
+    if (!pending.length) return output;
+    const limit = Math.max(1, Math.min(pending.length, Number(concurrency) || (isMobile() ? 10 : 24)));
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const index = pending[cursor];
+        cursor += 1;
+        output[index] = await cachedPreview(list[index]);
+      }
+    };
+    await Promise.all(Array.from({ length: limit }, worker));
+    return output;
   }
 
   async function cachedExcerpt(file) {
@@ -544,17 +608,91 @@
       row.appendChild(thumbnail);
     }
 
-    row.title = "\u53f3\u952e\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
-    row.addEventListener("contextmenu", event => {
-      if (typeof opts.canContextMenu === "function" && !opts.canContextMenu()) {
-        event.preventDefault();
-        return;
-      }
-      const list = typeof opts.getCategories === "function" ? opts.getCategories() : opts.categories;
-      openMenu(event, page, list);
+    row.title = "\u53f3\u952e\u6216\u957f\u6309\uff1a\u79fb\u52a8\u5206\u7c7b\u6216\u5220\u9664";
+    bindPageMenu(row, page, {
+      canContextMenu: opts.canContextMenu,
+      getCategories: opts.getCategories,
+      categories: opts.categories,
+      openMenu
     });
 
     return { row, category, checkbox, selectionLabel };
+  }
+
+  /* 桌面右键 + 移动端长按（460ms，滑动取消并吞掉松手后的误触 click） */
+  function bindPageMenu(element, page, options) {
+    const opts = options || {};
+    const openMenu = typeof opts.openMenu === "function" ? opts.openMenu : showPageMenu;
+    const canOpen = () => typeof opts.canContextMenu !== "function" || !!opts.canContextMenu();
+    const resolveCategories = () => (typeof opts.getCategories === "function" ? opts.getCategories() : opts.categories);
+
+    let pressTimer = 0;
+    let startX = 0;
+    let startY = 0;
+    let suppressClickUntil = 0;
+
+    const clearPress = () => {
+      if (pressTimer) {
+        cancelTimer(pressTimer);
+        pressTimer = 0;
+      }
+    };
+
+    element.addEventListener("contextmenu", event => {
+      if (!canOpen()) {
+        event.preventDefault();
+        return;
+      }
+      openMenu(event, page, resolveCategories());
+    });
+
+    element.addEventListener("touchstart", event => {
+      if (!canOpen()) return;
+      if (!event.touches || event.touches.length !== 1) {
+        clearPress();
+        return;
+      }
+      const touch = event.touches[0];
+      startX = touch.clientX;
+      startY = touch.clientY;
+      clearPress();
+      pressTimer = scheduleTimer(() => {
+        pressTimer = 0;
+        if (!canOpen()) return;
+        suppressClickUntil = Date.now() + 700;
+        try {
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            navigator.vibrate(12);
+          }
+        } catch (err) {
+          /* 忽略震动权限限制 */
+        }
+        openMenu({
+          clientX: startX,
+          clientY: startY,
+          preventDefault() {},
+          stopPropagation() {}
+        }, page, resolveCategories());
+      }, 460);
+    }, { passive: true });
+
+    element.addEventListener("touchmove", event => {
+      if (!pressTimer || !event.touches || !event.touches.length) return;
+      const touch = event.touches[0];
+      if (Math.hypot(touch.clientX - startX, touch.clientY - startY) > 10) {
+        clearPress();
+      }
+    }, { passive: true });
+
+    element.addEventListener("touchend", clearPress, { passive: true });
+    element.addEventListener("touchcancel", clearPress, { passive: true });
+
+    element.addEventListener("click", event => {
+      if (Date.now() < suppressClickUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
   }
 
   /* ---------- 分类 ---------- */
@@ -877,10 +1015,18 @@
     if (store && store.home) {
       Object.keys(store.home).forEach(key => {
         const item = store.home[key];
-        if (!item || !item.browse || !isUnder(item.browse, from)) return;
-        const next = remap(item.browse) || parentOf(from);
-        if (next) item.browse = next;
-        else delete store.home[key];
+        if (!item) return;
+        if (item.category && isUnder(item.category, from)) {
+          const nextCategory = remap(item.category);
+          if (nextCategory) item.category = nextCategory;
+          else {
+            item.category = parentOf(from) || null;
+            item.ownOnly = false;
+          }
+        }
+        if (item.browse && isUnder(item.browse, from)) {
+          item.browse = remap(item.browse) || parentOf(from) || "";
+        }
       });
     }
   }
@@ -1091,7 +1237,8 @@
   async function flushEditor(file) {
     if (!file) return;
     try {
-      const leaf = app.workspace.activeLeaf;
+      const ws = app && app.workspace;
+      const leaf = ws && (typeof ws.getMostRecentLeaf === "function" ? ws.getMostRecentLeaf() : ws.activeLeaf);
       const view = leaf && leaf.view;
       if (view && view.file && view.file.path === file.path && view.editor && typeof view.editor.save === "function") {
         await view.editor.save();
@@ -1332,15 +1479,20 @@
     }
   }
 
-  /* ---------- 右键菜单 ---------- */
+  /* ---------- 右键 / 移动端长按操作菜单 ---------- */
 
   let activeMenu = null;
+  let activeMenuBackdrop = null;
   let activeMenuCleanup = null;
 
   function closeMenu() {
     if (activeMenuCleanup) {
       activeMenuCleanup();
       activeMenuCleanup = null;
+    }
+    if (activeMenuBackdrop) {
+      activeMenuBackdrop.remove();
+      activeMenuBackdrop = null;
     }
     if (activeMenu) {
       activeMenu.remove();
@@ -1377,23 +1529,46 @@
     const hasChildren = path => allPaths.some(item => parentOf(item) === path);
 
     const current = canonicalName(page && page.category) || HOLE;
-    const anchorX = event.clientX;
-    const anchorY = event.clientY;
-    const menu = el("div", "mj-context-menu");
+    const anchorX = Number(event && event.clientX) || 12;
+    const anchorY = Number(event && event.clientY) || 12;
+    const sheetMode = isCompactViewport();
+    const menu = el("div", sheetMode ? "mj-context-menu is-sheet" : "mj-context-menu");
     menu.setAttribute("role", "menu");
     menu.addEventListener("click", clickEvent => clickEvent.stopPropagation());
+
+    let backdrop = null;
+    if (sheetMode) {
+      backdrop = el("div", "mj-sheet-backdrop");
+      backdrop.addEventListener("click", clickEvent => {
+        clickEvent.preventDefault();
+        clickEvent.stopPropagation();
+        closeMenu();
+      });
+    }
 
     let mode = "root";
     let browse = "";
     let searchValue = "";
 
     function reposition() {
+      const vv = window.visualViewport;
+      const vpHeight = vv ? vv.height : window.innerHeight;
+      const vpWidth = vv ? vv.width : window.innerWidth;
+      const vpTop = vv ? vv.offsetTop : 0;
+      if (sheetMode) {
+        const keyboardInset = Math.max(0, window.innerHeight - (vpTop + vpHeight));
+        menu.style.left = "";
+        menu.style.top = "";
+        menu.style.bottom = keyboardInset + "px";
+        menu.style.maxHeight = Math.max(180, Math.floor(vpHeight * 0.72)) + "px";
+        return;
+      }
       const width = menu.offsetWidth || 196;
       const height = menu.offsetHeight || 120;
-      const maxX = Math.max(12, window.innerWidth - width - 12);
-      const maxY = Math.max(12, window.innerHeight - height - 12);
+      const maxX = Math.max(12, vpWidth - width - 12);
+      const maxY = Math.max(vpTop + 12, vpTop + vpHeight - height - 12);
       menu.style.left = Math.max(12, Math.min(anchorX, maxX)) + "px";
-      menu.style.top = Math.max(12, Math.min(anchorY, maxY)) + "px";
+      menu.style.top = Math.max(vpTop + 12, Math.min(anchorY, maxY)) + "px";
     }
 
     async function moveTo(path) {
@@ -1403,7 +1578,7 @@
         refresh();
       } catch (error) {
         console.error("墨记：移动分类失败", error);
-        window.alert("移动分类失败：" + errorText(error));
+        notify("移动分类失败：" + errorText(error));
       }
     }
 
@@ -1609,9 +1784,13 @@
       }
 
       paintList();
-      if (keepSearchFocus && searchInput) searchInput.focus();
+      if (keepSearchFocus && searchInput && !isMobile()) searchInput.focus();
     }
 
+    if (backdrop) {
+      document.body.appendChild(backdrop);
+      activeMenuBackdrop = backdrop;
+    }
     document.body.appendChild(menu);
     activeMenu = menu;
     renderRoot();
@@ -1623,19 +1802,30 @@
       if (keyEvent.key === "Escape") closeMenu();
     };
     const onResize = () => reposition();
+    const vv = window.visualViewport;
     const timer = window.setTimeout(() => {
+      document.addEventListener("pointerdown", onOutside, true);
       document.addEventListener("click", onOutside);
       document.addEventListener("contextmenu", onOutside);
       document.addEventListener("keydown", onKeydown);
       window.addEventListener("resize", onResize);
+      if (vv) {
+        vv.addEventListener("resize", onResize);
+        vv.addEventListener("scroll", onResize);
+      }
     }, 0);
 
     activeMenuCleanup = () => {
       window.clearTimeout(timer);
+      document.removeEventListener("pointerdown", onOutside, true);
       document.removeEventListener("click", onOutside);
       document.removeEventListener("contextmenu", onOutside);
       document.removeEventListener("keydown", onKeydown);
       window.removeEventListener("resize", onResize);
+      if (vv) {
+        vv.removeEventListener("resize", onResize);
+        vv.removeEventListener("scroll", onResize);
+      }
     };
   }
 
@@ -1712,7 +1902,8 @@
       suffix += 1;
     }
     const file = await app.vault.create(target, diaryText(now));
-    await app.workspace.getLeaf("tab").openFile(file);
+    const leaf = isMobile() ? app.workspace.getLeaf(false) : app.workspace.getLeaf("tab");
+    await leaf.openFile(file);
     return file;
   }
 
@@ -1749,9 +1940,13 @@
     applyDiaryTimestamp,
     syncDiaryTimestamp,
     flushPendingTimestamps,
+    isMobile,
+    isCompactViewport,
+    notify,
     display,
     excerpt,
     cachedPreview,
+    loadPreviews,
     cachedExcerpt,
     clearCache,
     firstImage,
@@ -1761,6 +1956,7 @@
     getViewStore,
     leafKey,
     buildDiaryRow,
+    bindPageMenu,
     splitPath,
     joinPath,
     canonicalName,

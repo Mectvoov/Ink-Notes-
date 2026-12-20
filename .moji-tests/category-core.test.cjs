@@ -140,7 +140,7 @@ async function fixture(names, flags = {}) {
   const M = win.__MOJI_CORE__;
   for (const name of names) put(ROOT + name + '.md', M.hubText(name));
   return {
-    M, files, put, config, commands, trashed, storage, win,
+    M, app: mock, dv, files, put, config, commands, trashed, storage, win,
     emitModify: f => emit(vaultListeners, 'modify', f),
     emitLeafChange: f => { activeFile = f; emit(wsListeners, 'active-leaf-change'); },
     setActiveFile: f => { activeFile = f; },
@@ -526,10 +526,56 @@ test('cachedPreview 与 ensureHub 按 mtime 缓存避免重复读盘，分类改
     // 验证分类改名同步更新已保存的标签页视图状态
     const store = f.M.getViewStore();
     store.index['leaf-1'] = { category: '工作/AI', ownOnly: false, shown: 40 };
-    store.home['leaf-1'] = { browse: '工作' };
+    store.home['leaf-1'] = { category: '工作/AI', ownOnly: false, browse: '工作' };
     const renamed = await f.M.renameCategory('工作', '项目', [{ file: { path: diary.path }, category: '工作/AI' }]);
     assert.equal(renamed.ok, true);
     assert.equal(store.index['leaf-1'].category, '项目/AI');
+    assert.equal(store.home['leaf-1'].category, '项目/AI');
     assert.equal(store.home['leaf-1'].browse, '项目');
+  } finally { f.cleanup(); }
+});
+
+test('移动端后台能力：loadPreviews 限制并发读盘，createDiary 在移动端复用当前标签页', async () => {
+  const f = await fixture(['生活', '未分类']);
+  try {
+    let inFlight = 0;
+    let peak = 0;
+    const files = Array.from({ length: 12 }, (_, i) => {
+      const file = f.put('ink notes/日记/2026/12/m-' + i + '.md', '---\ntype: diary\n---\n正文' + i);
+      file.stat = { mtime: 100 + i };
+      return file;
+    });
+    const origCachedRead = f.app.vault.cachedRead;
+    f.app.vault.cachedRead = async file => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      const text = await origCachedRead(file);
+      inFlight -= 1;
+      return text;
+    };
+
+    const previews = await f.M.loadPreviews(files, 3);
+    assert.equal(previews.length, 12);
+    assert.equal(previews[0].summary, '正文0');
+    assert.equal(previews[11].summary, '正文11');
+    assert.ok(peak <= 3, '并发读盘超过上限：' + peak);
+
+    const leafCalls = [];
+    f.app.workspace.getLeaf = arg => {
+      leafCalls.push(arg);
+      return { openFile: async () => {} };
+    };
+    const fakeNow = {
+      weekday: 7,
+      toFormat: fmt => fmt === 'yyyy' ? '2026' : fmt === 'MM' ? '12' : fmt === 'yyyy-MM-dd' ? '2026-12-20' : fmt === 'HH:mm:ss' ? '12:00:00' : fmt === 'yyyy/MM/dd' ? '2026/12/20' : fmt === 'yyyy-MM-dd-HHmmss' ? '2026-12-20-120000' : '2026-W51'
+    };
+    f.dv.date = () => fakeNow;
+
+    f.app.isMobile = false;
+    await f.M.createDiary();
+    f.app.isMobile = true;
+    await f.M.createDiary();
+    assert.deepEqual(leafCalls, ['tab', false], '移动端应复用当前叶而非持续新开 tab');
   } finally { f.cleanup(); }
 });
